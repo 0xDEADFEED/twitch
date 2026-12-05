@@ -11,7 +11,7 @@ A Twitch userscript based on [TwitchAdSolutions VAFT 68.5.82](https://github.com
 
 The script runs at document start on HTTPS Twitch pages. It keeps captured Twitch headers in the page script's private state, outside the worker. The worker can request only the fixed playback operation at Twitch's GraphQL endpoint. That request omits browser cookies and rejects redirects. The upstream option to report fake ad completions has been removed.
 
-If the usual backup streams have ads or fail to load, the script gives Twitch's mini-player stream one last try. The extra attempt has a three-second limit and requires an ad-free playlist using the same video codec family. The mini-player stream may be lower resolution. If every attempt fails, the script plays the original Twitch stream for that break. The next break tries the backups again.
+If the usual backup streams have ads or fail to load, the script tries Twitch's Android mobile feed, then its mini-player. Each of these attempts has a three-second limit and requires an ad-free playlist using the same video codec family. The mini-player stream may be lower resolution. If every attempt fails, the script plays the original Twitch stream for that break. The next break tries the backups again.
 
 ## Test
 

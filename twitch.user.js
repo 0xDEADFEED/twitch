@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.3
+// @version      1.0.4
 // @description  Block Twitch video ads using backup streams
 // @updateURL    https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.meta.js
 // @downloadURL  https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js
@@ -2460,15 +2460,15 @@ SOFTWARE.
                     playerTypesToTry.push(streamInfo.LastCommittedBackupPlayerType);
                 }
             }
-            const miniPlayerType = 'picture-by-picture';
-            const miniPlayerBudgetMs = 3000;
-            const usingMiniPlayer = streamInfo.ActiveBackupPlayerType === miniPlayerType;
-            const tryMiniPlayer = nativeTail === 'ad' || usingMiniPlayer;
-            if (usingMiniPlayer) {
-                // Keep using the same mini-player session until this break ends.
-                playerTypesToTry.unshift(miniPlayerType);
-            } else if (tryMiniPlayer) {
-                playerTypesToTry.push(miniPlayerType);
+            const extraBackupTypes = ['mobile_feed-android', 'picture-by-picture'];
+            const extraBackupBudgetMs = 3000;
+            const activeBackup = streamInfo.ActiveBackupPlayerType;
+            const usingExtraBackup = extraBackupTypes.includes(activeBackup);
+            const tryExtraBackups = nativeTail === 'ad' || usingExtraBackup;
+            if (tryExtraBackups) {
+                playerTypesToTry.push(...extraBackupTypes.filter(type => type !== activeBackup));
+                // Reuse a working session until the current break ends.
+                if (usingExtraBackup) playerTypesToTry.unshift(activeBackup);
             }
             const readPlaylist = async response => ({
                 status: response.status,
@@ -2476,8 +2476,8 @@ SOFTWARE.
             });
             for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
                 const playerType = playerTypesToTry[playerTypeIndex];
-                const isMiniPlayer = playerType === miniPlayerType;
-                const deadline = isMiniPlayer ? Date.now() + miniPlayerBudgetMs : Infinity;
+                const isExtraBackup = extraBackupTypes.includes(playerType);
+                const deadline = isExtraBackup ? Date.now() + extraBackupBudgetMs : Infinity;
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);
                 // 5s (was 15s): in the CSAI-flip world a contaminated backup type can
@@ -2497,7 +2497,7 @@ SOFTWARE.
                         backupColdTokenFetches++;
                         try {
                             const accessTokenResponse = await getAccessToken(
-                                streamInfo.ChannelName, realPlayerType, isMiniPlayer ? miniPlayerBudgetMs : undefined
+                                streamInfo.ChannelName, realPlayerType, isExtraBackup ? extraBackupBudgetMs : undefined
                             );
                             if (accessTokenResponse.status === 200) {
                                 const accessToken = await accessTokenResponse.json();
@@ -2563,7 +2563,7 @@ SOFTWARE.
                     }
                     if (encodingsM3u8) {
                         try {
-                            const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution, streamInfo, isMiniPlayer);
+                            const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution, streamInfo, isExtraBackup);
                             const streamM3u8Response = await fetchWithTimeout(
                                 realFetch, streamM3u8Url, Math.min(8000, deadline - Date.now()),
                                 'Backup variant fetch (' + playerType + ')', readPlaylist
@@ -2575,11 +2575,11 @@ SOFTWARE.
                                         fallbackM3u8 = m3u8Text;
                                     }
                                     const hasMarkers = hasAdTags(m3u8Text);
-                                    const playable = !tryMiniPlayer || getPlaylistTailKind(m3u8Text) === 'live';
-                                    const clean = !hasMarkers && playable && (!isMiniPlayer || getHeldAdSegmentUrls(m3u8Text).length === 0);
+                                    const playable = !tryExtraBackups || getPlaylistTailKind(m3u8Text) === 'live';
+                                    const clean = !hasMarkers && playable && (!isExtraBackup || getHeldAdSegmentUrls(m3u8Text).length === 0);
                                     const lastCandidate = playerTypeIndex === playerTypesToTry.length - 1;
                                     if ((clean && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) ||
-                                        (!tryMiniPlayer && !fallbackM3u8 && lastCandidate)) {
+                                        (!tryExtraBackups && !fallbackM3u8 && lastCandidate)) {
                                         if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && !hasAdTags(m3u8Text)) {
                                             const prevType = streamInfo.LastCommittedBackupPlayerType;
                                             if (prevType && prevType !== playerType) {
@@ -2597,14 +2597,14 @@ SOFTWARE.
                                         backupM3u8 = m3u8Text;
                                         break;
                                     }
-                                    if (hasMarkers && !isMiniPlayer) {
+                                    if (hasMarkers && !isExtraBackup) {
                                         if (!streamInfo.LoggedBackupAdsByType) streamInfo.LoggedBackupAdsByType = new Set();
                                         if (!streamInfo.LoggedBackupAdsByType.has(playerType)) {
                                             streamInfo.LoggedBackupAdsByType.add(playerType);
                                             console.log('[AD DEBUG] Backup stream (' + playerType + ') also has ads');
                                         }
                                     }
-                                    if (!tryMiniPlayer && (isFullyCachedPlayerType || isDoingMinimalRequests)) {
+                                    if (!tryExtraBackups && (isFullyCachedPlayerType || isDoingMinimalRequests)) {
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
                                         break;
@@ -2615,7 +2615,7 @@ SOFTWARE.
                                     // caused the v58 freeze regression (issue #112) because the strip+recovery
                                     // loop would engage even when a clean alternate was available on another
                                     // player type.
-                                    if (!tryMiniPlayer && hasMarkers && lastCandidate) {
+                                    if (!tryExtraBackups && hasMarkers && lastCandidate) {
                                         if (!holdingLastResort) {
                                             console.log('[AD DEBUG] All backup player types ad-laden — taking ' + playerType + ' as last-resort fallback, holding it for 20s instead of searching every poll');
                                             streamInfo.AllBackupsAdLadenAt = Date.now();
@@ -2633,12 +2633,12 @@ SOFTWARE.
                         }
                     }
                     streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
-                    if (isFreshM3u8 || isMiniPlayer) {
+                    if (isFreshM3u8 || isExtraBackup) {
                         break;
                     }
                 }
             }
-            if (!tryMiniPlayer && !backupM3u8 && fallbackM3u8) {
+            if (!tryExtraBackups && !backupM3u8 && fallbackM3u8) {
                 // Don't fall back to a type we've already marked contaminated this break.
                 // Without this guard, when all Source types go ad-laden mid-break the iteration
                 // ends with no clean commit AND fallbackM3u8 still pointing at FallbackPlayerType's
@@ -2677,9 +2677,9 @@ SOFTWARE.
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
                     const sourceQualityTypes = ['embed', 'site', 'popout'];
-                    // Keep the usual quality preference across breaks. The low-resolution
-                    // backups can stay active within a break without pinning them for the next one.
-                    if ((PinBackupPlayerType && backupPlayerType !== 'autoplay' && backupPlayerType !== miniPlayerType) || sourceQualityTypes.includes(backupPlayerType)) {
+                    const isExtraBackup = extraBackupTypes.includes(backupPlayerType);
+                    // Extra backups stay active within a break and keep their usual order on the next one.
+                    if ((PinBackupPlayerType && backupPlayerType !== 'autoplay' && !isExtraBackup) || sourceQualityTypes.includes(backupPlayerType)) {
                         if (!hasAdTags(backupM3u8)) {
                             streamInfo.PinnedBackupPlayerType = backupPlayerType;
                         } else {
@@ -2688,7 +2688,7 @@ SOFTWARE.
                     }
                     console.log(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}`);
                     if (streamInfo.EscapeHatchFired) {
-                        const qualityTier = backupPlayerType === 'autoplay' || backupPlayerType === miniPlayerType ? '360p' : 'Source';
+                        const qualityTier = backupPlayerType === 'autoplay' || backupPlayerType === 'picture-by-picture' ? '360p' : 'Source';
                         console.log('[AD DEBUG] Post-escape backup: ' + backupPlayerType + ' (' + qualityTier + ') — recovered from sticky-path freeze');
                     } else if (backupPlayerType === 'autoplay' && PreferLowQualityBackup) {
                         const sourceTried = streamInfo.LoggedBackupAdsByType?.size || 0;
@@ -2707,7 +2707,7 @@ SOFTWARE.
                             // Full probe just ran — reset re-probe counter (we just tested Source-tier)
                             streamInfo.FastAutoplayConsecutive = 0;
                         }
-                    } else if (FastAutoplayFirstTry && backupPlayerType !== 'autoplay' && backupPlayerType !== miniPlayerType) {
+                    } else if (FastAutoplayFirstTry && backupPlayerType !== 'autoplay' && !isExtraBackup) {
                         // Source-tier type committed cleanly — channel recovered. Reset the
                         // SSAI-uniform signal so next break does normal iteration. Also reset
                         // the re-probe counter since we just got a Source-tier win.
@@ -2721,7 +2721,7 @@ SOFTWARE.
                 console.log('[AD DEBUG] No ad-free backup stream found — ads may leak. Tried: ' + playerTypesToTry.join(', '));
             }
             // TODO: Improve hevc stripping. It should always strip when there is a codec mismatch (both ways)
-            const stripEnhanced = isEnhanced && streamInfo.ModifiedM3U8 && backupPlayerType !== miniPlayerType;
+            const stripEnhanced = isEnhanced && streamInfo.ModifiedM3U8 && !extraBackupTypes.includes(backupPlayerType);
             if (IsAdStrippingEnabled || stripEnhanced) {
                 if (EarlyAdRelease && backupM3u8 && textStr === backupM3u8 && backupPlayerType) {
                     textStr = applyEarlyAdRelease(textStr, streamInfo, backupPlayerType);
@@ -3928,7 +3928,8 @@ SOFTWARE.
                 playerRootDiv.appendChild(adBlockDiv);
             }
             if (adBlockDiv != null) {
-                const backupLabel = data.activeBackupPlayerType === 'picture-by-picture' ? 'mini-player' : data.activeBackupPlayerType;
+                const backupLabels = { 'mobile_feed-android': 'mobile feed', 'picture-by-picture': 'mini-player' };
+                const backupLabel = backupLabels[data.activeBackupPlayerType] ?? data.activeBackupPlayerType;
                 const bannerText = data.usingOriginalPlaylist ? 'Playing Twitch ad to keep playback going'
                     : 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '') + (backupLabel ? ' (' + backupLabel + ')' : '');
                 if (adBlockDiv.P.textContent !== bannerText) { adBlockDiv.P.textContent = bannerText; }
@@ -4406,7 +4407,8 @@ SOFTWARE.
             }
         };
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), playerType === 'picture-by-picture' ? 3000 : 5000);
+        const isExtraBackup = playerType === 'picture-by-picture' || (playerType === 'mobile_feed' && platform === 'android');
+        const timeoutId = setTimeout(() => controller.abort(), isExtraBackup ? 3000 : 5000);
         try {
             // Only the page closure holds captured credentials. Workers provide playback
             // parameters, while the endpoint, operation and request options are fixed here.

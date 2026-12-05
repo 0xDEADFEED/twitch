@@ -99,6 +99,11 @@ function startPage(path = '/test_channel', media = new Map(), timers = { setTime
             const reply = media.get(url);
             return typeof reply === 'function' ? reply(options) : new Response(reply);
         }
+        if (isMobileFeedTokenRequest({ url, options })) {
+            return new Response(JSON.stringify({
+                data: { streamPlaybackAccessToken: { value: 'mobile-feed-token', signature: 'mobile-feed-signature' } }
+            }));
+        }
         if (isMiniPlayerTokenRequest({ url, options })) {
             return new Response(JSON.stringify({
                 data: { streamPlaybackAccessToken: { value: 'mini-token', signature: 'mini-signature' } }
@@ -276,14 +281,17 @@ const nativeAd = [
 const cleanNative = '#EXTM3U\n#EXTINF:2,live\ncurrent.ts';
 const cleanBackup = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/backup/live.ts';
 const backupMasterUrl = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=test-signature&token=test-stream-token';
+const mobileFeedMasterUrl = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=mobile-feed-signature&token=mobile-feed-token&player_type=mobile_feed';
+const mobileFeedPlaylistUrl = 'https://video.example.invalid/mobile-feed/index.m3u8';
+const cleanMobileFeed = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/mobile-feed/live.ts';
 const miniMasterUrl = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=mini-signature&token=mini-token';
 const miniPlaylistUrl = 'https://video.example.invalid/mini/index.m3u8';
 const cleanMini = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/mini/live.ts';
 
-function backupMaster(variantUrl, codec = 'avc1.4d401e') {
+function backupMaster(variantUrl, codec = 'avc1.4d401e', resolution = '640x360') {
     return [
         '#EXTM3U',
-        '#EXT-X-STREAM-INF:RESOLUTION=640x360,FRAME-RATE=30,CODECS="' + codec + '"',
+        '#EXT-X-STREAM-INF:RESOLUTION=' + resolution + ',FRAME-RATE=30,CODECS="' + codec + '"',
         variantUrl
     ].join('\n');
 }
@@ -293,9 +301,15 @@ function isMiniPlayerTokenRequest({ url, options }) {
         JSON.parse(options.body).variables?.playerType === 'picture-by-picture';
 }
 
+function isMobileFeedTokenRequest({ url, options }) {
+    return url === endpoint && !!options?.body &&
+        JSON.parse(options.body).variables?.playerType === 'mobile_feed';
+}
+
 test('plays native media when the backup also has ads and checks backups at the next break', async () => {
     const media = new Map([
         [playlistUrl, nativeAd], [backupMasterUrl, backupMaster(backupUrl)], [backupUrl, nativeAd],
+        [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl)], [mobileFeedPlaylistUrl, nativeAd],
         [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, nativeAd],
         [adMediaUrl, 'original ad media'], [adPartUrl, 'original ad part']
     ]);
@@ -313,6 +327,7 @@ test('plays native media when the backup also has ads and checks backups at the 
     assert.equal(banner.isStrippingAdSegments, false);
     const initialBackupProbes = browser.network.filter(({ url }) => url === backupUrl).length;
     assert.ok(initialBackupProbes > 0);
+    assert.equal(browser.network.filter(({ url }) => url === mobileFeedPlaylistUrl).length, 1);
     assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 1);
 
     // Stick to the original session through the break, even if an ad marker drops early.
@@ -335,6 +350,7 @@ test('plays native media when the backup also has ads and checks backups at the 
     media.set(playlistUrl, nativeAd);
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanBackup);
     assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, initialBackupProbes + 1);
+    assert.equal(browser.network.filter(({ url }) => url === mobileFeedPlaylistUrl).length, 1);
     assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 1);
     assert.equal(browser.workerMessages.some(message => message.key === 'ReloadPlayer'), false);
 });
@@ -349,12 +365,45 @@ test('keeps using a clean backup when one is available', async () => {
     const banner = browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner');
     assert.equal(banner.activeBackupPlayerType, 'site');
     assert.equal(banner.usingOriginalPlaylist, false);
+    assert.equal(browser.network.some(isMobileFeedTokenRequest), false);
     assert.equal(browser.network.some(isMiniPlayerTokenRequest), false);
 });
 
-test('uses the mini-player last and reuses its session for the rest of the break', async () => {
+test('uses the codec-compatible Android mobile feed before probing the mini-player', async () => {
+    const resolution = '1920x1080';
+    const codec = 'avc1.64002a';
     const media = new Map([
         [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl, codec, resolution)],
+        [mobileFeedPlaylistUrl, cleanMobileFeed],
+        [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, cleanMini]
+    ]);
+    const browser = startPage('/test_channel', media);
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+    const stream = player.StreamInfosByUrl[playlistUrl];
+    stream.Urls[playlistUrl] = { Resolution: resolution, FrameRate: 30, Codecs: codec };
+
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMobileFeed);
+    const normalProbe = browser.network.findIndex(({ url }) => url === backupUrl);
+    const mobileFeedProbe = browser.network.findIndex(isMobileFeedTokenRequest);
+    assert.ok(normalProbe >= 0 && mobileFeedProbe > normalProbe);
+    assert.equal(JSON.parse(browser.network[mobileFeedProbe].options.body).variables.platform, 'android');
+    assert.equal(browser.network.some(isMiniPlayerTokenRequest), false);
+    assert.equal(stream.ActiveBackupPlayerType, 'mobile_feed-android');
+    assert.equal(stream.PinnedBackupPlayerType, null);
+
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMobileFeed);
+    assert.equal(browser.network.filter(isMobileFeedTokenRequest).length, 1);
+    assert.equal(browser.network.filter(({ url }) => url === mobileFeedPlaylistUrl).length, 2);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+});
+
+test('skips a codec-incompatible Android mobile feed and keeps the clean mini-player session', async () => {
+    const media = new Map([
+        [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl, 'hvc1.1.6.L93.B0')],
+        [mobileFeedPlaylistUrl, cleanMobileFeed],
         [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, cleanMini]
     ]);
     const browser = startPage('/test_channel', media);
@@ -363,14 +412,17 @@ test('uses the mini-player last and reuses its session for the rest of the break
 
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMini);
     const normalProbe = browser.network.findIndex(({ url }) => url === backupUrl);
+    const mobileFeedProbe = browser.network.findIndex(isMobileFeedTokenRequest);
     const miniProbe = browser.network.findIndex(isMiniPlayerTokenRequest);
-    assert.ok(normalProbe >= 0 && miniProbe > normalProbe);
+    assert.ok(normalProbe >= 0 && mobileFeedProbe > normalProbe && miniProbe > mobileFeedProbe);
+    assert.equal(browser.network.some(({ url }) => url === mobileFeedPlaylistUrl), false);
     assert.equal(browser.network[miniProbe].options.redirect, 'error');
     assert.equal(JSON.parse(browser.network[miniProbe].options.body).variables.platform, 'web');
     assert.equal(player.StreamInfosByUrl[playlistUrl].PinnedBackupPlayerType, null);
     assert.equal(browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner').activeBackupPlayerType, 'picture-by-picture');
 
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMini);
+    assert.equal(browser.network.filter(isMobileFeedTokenRequest).length, 1);
     assert.equal(browser.network.filter(isMiniPlayerTokenRequest).length, 1);
     assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 2);
     assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
@@ -390,7 +442,7 @@ test('plays the original stream when the mini-player uses an incompatible codec'
     assert.equal(browser.network.some(({ url }) => url === miniPlaylistUrl), false);
 });
 
-test('abandons the mini-player if its playlist body stalls past the probe deadline', async () => {
+test('moves to the next backup when an extra playlist stalls, then plays the original', async () => {
     const pendingTimers = new Map();
     const timers = {
         setTimeout(callback, delay) {
@@ -400,29 +452,36 @@ test('abandons the mini-player if its playlist body stalls past the probe deadli
         },
         clearTimeout(id) { pendingTimers.delete(id); }
     };
-    let playlistRequested;
-    const started = new Promise(resolve => { playlistRequested = resolve; });
+    let mobileFeedRequested;
+    let miniPlayerRequested;
+    const mobileFeedStarted = new Promise(resolve => { mobileFeedRequested = resolve; });
+    const miniPlayerStarted = new Promise(resolve => { miniPlayerRequested = resolve; });
+    const stalledPlaylist = requested => ({ signal }) => {
+        requested();
+        return new Response(new ReadableStream({
+            start(controller) {
+                signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+            }
+        }));
+    };
     const media = new Map([
         [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl)],
+        [mobileFeedPlaylistUrl, stalledPlaylist(mobileFeedRequested)],
         [miniMasterUrl, backupMaster(miniPlaylistUrl)],
-        [miniPlaylistUrl, ({ signal }) => {
-            playlistRequested();
-            return new Response(new ReadableStream({
-                start(controller) {
-                    signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
-                }
-            }));
-        }]
+        [miniPlaylistUrl, stalledPlaylist(miniPlayerRequested)]
     ]);
     const browser = startPage('/test_channel', media, timers);
     const { player } = await browser.startPlayer();
     player.registerPlaylist(playlistUrl, backupUrl);
 
     const playlist = player.fetch(playlistUrl);
-    await started;
-    const deadline = [...pendingTimers.values()].at(-1);
-    assert.ok(deadline.delay > 0 && deadline.delay <= 3000);
-    deadline.callback();
+    for (const started of [mobileFeedStarted, miniPlayerStarted]) {
+        await started;
+        const deadline = [...pendingTimers.values()].at(-1);
+        assert.ok(deadline.delay > 0 && deadline.delay <= 3000);
+        deadline.callback();
+    }
     assert.equal(await (await playlist).text(), nativeAd);
 });
 
