@@ -26,7 +26,7 @@ const twitchWorker = `
 `;
 const authorization = 'OAuth test-value';
 
-function startPage(path = '/test_channel', media = new Map()) {
+function startPage(path = '/test_channel', media = new Map(), timers = { setTimeout() {}, clearTimeout() {} }) {
     const location = new URL('https://www.twitch.tv' + path);
     const network = [];
     const blobReads = [];
@@ -88,9 +88,17 @@ function startPage(path = '/test_channel', media = new Map()) {
 
     async function fetch(url, options) {
         network.push({ url, options });
-        if (media.has(url)) return new Response(media.get(url));
+        if (media.has(url)) {
+            const reply = media.get(url);
+            return typeof reply === 'function' ? reply(options) : new Response(reply);
+        }
+        if (isMiniPlayerTokenRequest({ url, options })) {
+            return new Response(JSON.stringify({
+                data: { streamPlaybackAccessToken: { value: 'mini-token', signature: 'mini-signature' } }
+            }));
+        }
         return new Response(JSON.stringify({
-            data: { streamPlaybackAccessToken: { value: 'test-stream-token' } }
+            data: { streamPlaybackAccessToken: { value: 'test-stream-token', signature: 'test-signature' } }
         }));
     }
 
@@ -100,7 +108,8 @@ function startPage(path = '/test_channel', media = new Map()) {
         crypto: webcrypto,
         fetch,
         console: { log() {}, error() {} },
-        setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {}
+        ...timers,
+        setInterval() {}, clearInterval() {}
     };
     const page = vm.createContext({
         ...browserGlobals,
@@ -259,10 +268,28 @@ const nativeAd = [
 ].join('\n');
 const cleanNative = '#EXTM3U\n#EXTINF:2,live\ncurrent.ts';
 const cleanBackup = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/backup/live.ts';
+const backupMasterUrl = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=test-signature&token=test-stream-token';
+const miniMasterUrl = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=mini-signature&token=mini-token';
+const miniPlaylistUrl = 'https://video.example.invalid/mini/index.m3u8';
+const cleanMini = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/mini/live.ts';
+
+function backupMaster(variantUrl, codec = 'avc1.4d401e') {
+    return [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:RESOLUTION=640x360,FRAME-RATE=30,CODECS="' + codec + '"',
+        variantUrl
+    ].join('\n');
+}
+
+function isMiniPlayerTokenRequest({ url, options }) {
+    return url === endpoint && !!options?.body &&
+        JSON.parse(options.body).variables?.playerType === 'picture-by-picture';
+}
 
 test('plays native media when the backup also has ads and checks backups at the next break', async () => {
     const media = new Map([
-        [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [playlistUrl, nativeAd], [backupMasterUrl, backupMaster(backupUrl)], [backupUrl, nativeAd],
+        [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, nativeAd],
         [adMediaUrl, 'original ad media'], [adPartUrl, 'original ad part']
     ]);
     const browser = startPage('/test_channel', media);
@@ -277,20 +304,22 @@ test('plays native media when the backup also has ads and checks backups at the 
     const banner = browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner');
     assert.equal(banner.usingOriginalPlaylist, true);
     assert.equal(banner.isStrippingAdSegments, false);
-    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+    const initialBackupProbes = browser.network.filter(({ url }) => url === backupUrl).length;
+    assert.ok(initialBackupProbes > 0);
+    assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 1);
 
     // Stick to the original session through the break, even if an ad marker drops early.
     const withoutMarker = nativeAd.split('\n').filter(line => !line.startsWith('#EXT-X-DATERANGE:')).join('\n');
     media.set(playlistUrl, withoutMarker);
     media.set(backupUrl, cleanBackup);
     assert.equal(await (await player.fetch(playlistUrl)).text(), withoutMarker);
-    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, initialBackupProbes);
 
     media.set(playlistUrl, cleanNative);
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanNative);
     media.set(playlistUrl, nativeAd);
     assert.equal(await (await player.fetch(playlistUrl)).text(), nativeAd);
-    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, initialBackupProbes);
 
     media.set(playlistUrl, cleanNative);
     for (let poll = 0; poll < 3; poll++) {
@@ -298,7 +327,8 @@ test('plays native media when the backup also has ads and checks backups at the 
     }
     media.set(playlistUrl, nativeAd);
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanBackup);
-    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 2);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, initialBackupProbes + 1);
+    assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 1);
     assert.equal(browser.workerMessages.some(message => message.key === 'ReloadPlayer'), false);
 });
 
@@ -312,6 +342,81 @@ test('keeps using a clean backup when one is available', async () => {
     const banner = browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner');
     assert.equal(banner.activeBackupPlayerType, 'site');
     assert.equal(banner.usingOriginalPlaylist, false);
+    assert.equal(browser.network.some(isMiniPlayerTokenRequest), false);
+});
+
+test('uses the mini-player last and reuses its session for the rest of the break', async () => {
+    const media = new Map([
+        [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, cleanMini]
+    ]);
+    const browser = startPage('/test_channel', media);
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMini);
+    const normalProbe = browser.network.findIndex(({ url }) => url === backupUrl);
+    const miniProbe = browser.network.findIndex(isMiniPlayerTokenRequest);
+    assert.ok(normalProbe >= 0 && miniProbe > normalProbe);
+    assert.equal(browser.network[miniProbe].options.redirect, 'error');
+    assert.equal(JSON.parse(browser.network[miniProbe].options.body).variables.platform, 'web');
+    assert.equal(player.StreamInfosByUrl[playlistUrl].PinnedBackupPlayerType, null);
+    assert.equal(browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner').activeBackupPlayerType, 'picture-by-picture');
+
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMini);
+    assert.equal(browser.network.filter(isMiniPlayerTokenRequest).length, 1);
+    assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 2);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+});
+
+test('plays the original stream when the mini-player uses an incompatible codec', async () => {
+    const media = new Map([
+        [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [miniMasterUrl, backupMaster(miniPlaylistUrl, 'hvc1.1.6.L93.B0')], [miniPlaylistUrl, cleanMini]
+    ]);
+    const browser = startPage('/test_channel', media);
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+
+    assert.equal(await (await player.fetch(playlistUrl)).text(), nativeAd);
+    assert.equal(browser.network.some(({ url }) => url === miniMasterUrl), true);
+    assert.equal(browser.network.some(({ url }) => url === miniPlaylistUrl), false);
+});
+
+test('abandons the mini-player if its playlist body stalls past the probe deadline', async () => {
+    const pendingTimers = new Map();
+    const timers = {
+        setTimeout(callback, delay) {
+            const id = Symbol();
+            pendingTimers.set(id, { callback, delay });
+            return id;
+        },
+        clearTimeout(id) { pendingTimers.delete(id); }
+    };
+    let playlistRequested;
+    const started = new Promise(resolve => { playlistRequested = resolve; });
+    const media = new Map([
+        [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [miniMasterUrl, backupMaster(miniPlaylistUrl)],
+        [miniPlaylistUrl, ({ signal }) => {
+            playlistRequested();
+            return new Response(new ReadableStream({
+                start(controller) {
+                    signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+                }
+            }));
+        }]
+    ]);
+    const browser = startPage('/test_channel', media, timers);
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+
+    const playlist = player.fetch(playlistUrl);
+    await started;
+    const deadline = [...pendingTimers.values()].at(-1);
+    assert.ok(deadline.delay > 0 && deadline.delay <= 3000);
+    deadline.callback();
+    assert.equal(await (await playlist).text(), nativeAd);
 });
 
 test('continues blocking replay ad requests on the known ad hosts', async () => {
