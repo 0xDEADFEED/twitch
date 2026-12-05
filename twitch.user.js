@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.5
+// @version      1.0.6
 // @description  Block Twitch video ads using backup streams
 // @updateURL    https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.meta.js
 // @downloadURL  https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js
@@ -645,6 +645,8 @@ SOFTWARE.
                 twitchWorkers.push(this);
                 this.addEventListener('message', (e) => {
                     if (e.data.key == 'UpdateAdBlockBanner') {
+                        if (this !== twitchWorkers[0]) return;
+                        trackOriginalAdHandoff(e.data, this);
                         playerBufferState.lastWorkerPollAt = Date.now();
                         playerBufferState.usingOriginalPlaylist = !!e.data.usingOriginalPlaylist;
                         updateAdblockBanner(e.data);
@@ -3196,6 +3198,7 @@ SOFTWARE.
         weJustPaused: 0,
         allBackupsAdLaden: false,// worker is holding an ad-laden backup: every type had ads this break
         usingOriginalPlaylist: false,
+        originalAdHandoff: null,
         loggedAdLadenStallSkip: false,
         inAdBreak: false,
         vaftEverUnmuted: false
@@ -3226,6 +3229,57 @@ SOFTWARE.
         loggedOfflineSkipAt = now;
         console.log('[AD DEBUG] Offline (navigator.onLine=false) — skipping ' + what + '; it cannot succeed and would spend the recovery budget needed once the connection returns');
     }
+    function trackOriginalAdHandoff(data, worker) {
+        const now = Date.now();
+        const path = document.location.pathname;
+        const handoff = playerBufferState.originalAdHandoff;
+        const sameHandoff = handoff?.worker === worker && handoff.path === path &&
+            (handoff.liveAt === null || now - handoff.liveAt < 30000);
+        if (data.hasAds && data.usingOriginalPlaylist) {
+            if (!sameHandoff) {
+                playerBufferState.originalAdHandoff = {
+                    worker, path, wasPlaying: false, userIntervened: false,
+                    liveAt: null, lastAdvanceAt: now, position: null, attempted: false
+                };
+            } else {
+                handoff.liveAt = null;
+            }
+        } else if (sameHandoff && data.hasAds) {
+            playerBufferState.originalAdHandoff = null;
+        } else if (sameHandoff && handoff.liveAt === null) {
+            handoff.liveAt = now;
+            handoff.lastAdvanceAt = now;
+        }
+    }
+    function recoverOriginalAdHandoff(player, video) {
+        const handoff = playerBufferState.originalAdHandoff;
+        if (!handoff) return;
+        if (handoff.worker !== twitchWorkers[0] || handoff.path !== document.location.pathname) {
+            playerBufferState.originalAdHandoff = null;
+            return;
+        }
+        if (handoff.attempted || handoff.userIntervened || !video || video.ended) return;
+
+        if (handoff.liveAt === null) {
+            handoff.wasPlaying ||= !player.isPaused() && !video.paused && video.readyState >= 2;
+            handoff.position = video.currentTime;
+            return;
+        }
+        const now = Date.now();
+        if (!handoff.wasPlaying || now - handoff.liveAt >= 30000) return;
+        if (!video.paused && video.readyState >= 2 && video.currentTime > handoff.position) {
+            handoff.lastAdvanceAt = now;
+        }
+        handoff.position = video.currentTime;
+
+        // The first live segments can arrive while the player still has ads buffered.
+        // Keep watching after that poll in case the playhead stalls at the boundary.
+        if (now - handoff.lastAdvanceAt >= 4500 && !isOfflineNow()) {
+            handoff.attempted = true;
+            console.log('[AD DEBUG] Recovering stalled playback after Twitch ad fallback');
+            doTwitchPlayerTask(false, true, 'native-ad');
+        }
+    }
     function monitorPlayerBuffering() {
         // Always reschedule the next tick, even if the body throws — a single unexpected
         // exception (e.g. a Twitch-side player-shape change) would otherwise silently kill
@@ -3254,6 +3308,9 @@ SOFTWARE.
                         playerBufferState.userPauseIntent = false;
                         playerBufferState.loggedPauseIntent = false;
                     });
+                }
+                if (playerAndState.state.props?.content?.type === 'live') {
+                    recoverOriginalAdHandoff(playerAndState.player, video);
                 }
             }
         }
@@ -3636,6 +3693,21 @@ SOFTWARE.
         // Force immediate tick when tab becomes visible so stalls are caught fast on return
         if (typeof document !== 'undefined' && !monitorPlayerBuffering.visibilityHooked) {
             monitorPlayerBuffering.visibilityHooked = true;
+            // A MediaSource reset can also emit pause, so use the playback controls
+            // to recognize intentional pauses while the original ad is handing back.
+            document.addEventListener('click', event => {
+                const handoff = playerBufferState.originalAdHandoff;
+                if (handoff && event.isTrusted && event.target?.closest?.('video, [data-a-target="player-play-pause-button"]')) {
+                    handoff.userIntervened = true;
+                }
+            }, true);
+            document.addEventListener('keydown', event => {
+                const handoff = playerBufferState.originalAdHandoff;
+                if (handoff && event.isTrusted && (event.code === 'Space' || event.code === 'KeyK') &&
+                    !event.target?.closest?.('input, textarea, [contenteditable="true"]')) {
+                    handoff.userIntervened = true;
+                }
+            }, true);
             document.addEventListener('visibilitychange', () => {
                 if (!isDocumentHidden() && !monitorPlayerBuffering.pendingTick) {
                     monitorPlayerBuffering.pendingTick = true;
@@ -4057,7 +4129,8 @@ SOFTWARE.
             return;
         }
         const wasPaused = player.isPaused() || player.core?.paused;
-        if (wasPaused) {
+        const recoveringOriginalAd = reloadKind === 'native-ad';
+        if (wasPaused && !recoveringOriginalAd) {
             // User deliberately paused — respect their intent, don't auto-resume
             if (playerBufferState.userPauseIntent) {
                 if (!playerBufferState.loggedPauseIntent) {
@@ -4090,7 +4163,7 @@ SOFTWARE.
             console.log('[AD DEBUG] Downgraded reload to pause/play to preserve PiP');
             return;
         }
-        if (isReload) {
+        if (isReload && !recoveringOriginalAd) {
             // Skip reload if the player is already healthy — avoids disrupting smooth playback.
             // But if we're way behind live edge (e.g. after a long ad break), proceed with reload to reset latency.
             const video = player.getHTMLVideoElement?.();
@@ -4291,7 +4364,7 @@ SOFTWARE.
             // the teardown pause. Unarmed, that reads as userPauseIntent, which suppresses the
             // 5500ms unmute backstop — armed on this path too, see the gate above — and lets a
             // phantom pause stand in for a real one.
-            if (hardReload || refreshToken) {
+            if (hardReload || refreshToken || recoveringOriginalAd) {
                 playerBufferState.weJustPaused = Date.now();
             }
             // Before setSrc: FFZ swaps the element inside it. See armFfzCompressorResume.

@@ -40,6 +40,7 @@ function startPage(path = '/test_channel', media = new Map(), timers = { setTime
     const blobs = new Map();
     const pageMessages = [];
     const workerMessages = [];
+    const documentEvents = new Map();
 
     class PageUrl extends URL {
         static createObjectURL(blob) {
@@ -131,7 +132,7 @@ function startPage(path = '/test_channel', media = new Map(), timers = { setTime
         document: {
             location,
             readyState: 'loading',
-            addEventListener() {},
+            addEventListener(type, handler) { documentEvents.set(type, handler); },
             getElementById() { return null; },
             querySelector() { return null; },
             querySelectorAll() { return []; }
@@ -164,8 +165,71 @@ function startPage(path = '/test_channel', media = new Map(), timers = { setTime
         return { worker, player, source };
     }
 
-    return { page, network, blobReads, pageMessages, workerMessages, startPlayer };
+    return { page, network, blobReads, pageMessages, workerMessages, documentEvents, startPlayer };
 }
+
+test('recovers a stalled ad handoff once and preserves healthy or deliberately paused playback', async t => {
+    for (const scenario of ['stalled', 'playing', 'user paused', 'navigated away']) {
+        await t.test(scenario, async () => {
+            let now = 10000;
+            let monitor;
+            const browser = startPage('/test_channel', new Map(), {
+                Date: class extends Date { static now() { return now; } },
+                setTimeout(callback, delay) { if (delay === 600) monitor = callback; },
+                clearTimeout() {}
+            });
+            const videoEvents = new Map();
+            const video = {
+                paused: false, readyState: 4, ended: false, currentTime: 80,
+                addEventListener(type, handler) { videoEvents.set(type, handler); }
+            };
+            let plays = 0;
+            const reloads = [];
+            const player = {
+                core: { state: {} },
+                isPaused: () => video.paused,
+                getState: () => 'Playing',
+                getBufferDuration: () => 3,
+                getHTMLVideoElement: () => video,
+                play() { plays++; }
+            };
+            const playerState = {
+                props: { content: { type: 'live' } },
+                setInitialPlaybackSettings() {},
+                setSrc(options) { reloads.push({ ...options }); }
+            };
+            const root = { __reactContainer: { child: { stateNode: player, sibling: { stateNode: playerState } } } };
+            browser.page.document.querySelector = selector => selector === '#root' ? root : null;
+            const { worker } = await browser.startPlayer();
+            await worker.receive({ key: 'UpdateAdBlockBanner', hasAds: true, usingOriginalPlaylist: true });
+            monitor();
+            await worker.receive({ key: 'UpdateAdBlockBanner', hasAds: false, usingOriginalPlaylist: true });
+            video.currentTime++;
+            now += 600;
+            monitor();
+
+            if (scenario === 'user paused') {
+                browser.documentEvents.get('click')({ isTrusted: true, target: { closest: () => true } });
+            }
+            if (scenario === 'navigated away') browser.page.document.location.pathname = '/another_channel';
+            if (scenario !== 'playing') {
+                video.paused = true;
+                video.readyState = 1;
+                video.currentTime = 0;
+                videoEvents.get('pause')();
+            }
+            for (let tick = 0; tick < 20; tick++) {
+                now += 600;
+                if (scenario === 'playing') video.currentTime += 0.6;
+                monitor();
+            }
+            assert.deepEqual(reloads, scenario === 'stalled'
+                ? [{ isNewMediaPlayerInstance: false, refreshAccessToken: false }]
+                : []);
+            assert.equal(plays, scenario === 'stalled' ? 1 : 0);
+        });
+    }
+});
 
 test('keeps session headers in the page closure and uses them for Twitch playback only', async () => {
     const browser = startPage();
