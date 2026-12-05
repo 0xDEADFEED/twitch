@@ -399,6 +399,28 @@ test('uses the codec-compatible Android mobile feed before probing the mini-play
     assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
 });
 
+test('keeps using the clean Android feed when the ad marker disappears before the ad media', async () => {
+    const media = new Map([
+        [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl)],
+        [mobileFeedPlaylistUrl, cleanMobileFeed]
+    ]);
+    const browser = startPage('/test_channel', media);
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMobileFeed);
+
+    const unmarkedAd = nativeAd.split('\n').filter(line => !line.startsWith('#EXT-X-DATERANGE:')).join('\n');
+    media.set(playlistUrl, unmarkedAd);
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMobileFeed);
+    assert.equal(player.StreamInfosByUrl[playlistUrl].IsMidroll, true);
+    assert.equal(browser.network.filter(isMobileFeedTokenRequest).length, 1);
+
+    media.set(mobileFeedPlaylistUrl, nativeAd);
+    assert.equal(await (await player.fetch(playlistUrl)).text(), unmarkedAd);
+    assert.equal(browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner').usingOriginalPlaylist, true);
+});
+
 test('skips a codec-incompatible Android mobile feed and keeps the clean mini-player session', async () => {
     const media = new Map([
         [playlistUrl, nativeAd], [backupUrl, nativeAd],

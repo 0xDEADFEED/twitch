@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.4
+// @version      1.0.5
 // @description  Block Twitch video ads using backup streams
 // @updateURL    https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.meta.js
 // @downloadURL  https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js
@@ -1990,7 +1990,8 @@ SOFTWARE.
         if (!rawAdTags && !streamInfo.IsShowingAd) {
             reportUnmarkedAdSegments(textStr);
         }
-        let haveAdTags = rawAdTags;
+        // Keep checking backups while an active break still ends in ad media.
+        let haveAdTags = rawAdTags || nativeTail === 'ad';
         // LiveMarkerBreakEnd (default on): once Twitch marks the playlist live again after the last ad
         // and live content follows the held ad block, the markers that remain are leftovers, so
         // the poll counts as clean and the usual 3-clean-poll rule ends the break. The same test
@@ -2051,7 +2052,9 @@ SOFTWARE.
                 streamInfo.AdEndBounceCount = 0;
             }
             streamInfo.CleanPlaylistCount = 0;
-            streamInfo.IsMidroll = textStr.includes('"MIDROLL"') || textStr.includes('"midroll"');
+            if (rawAdTags) {
+                streamInfo.IsMidroll = textStr.includes('"MIDROLL"') || textStr.includes('"midroll"');
+            }
             if (!streamInfo.IsShowingAd) {
                 streamInfo.IsShowingAd = true;
                 streamInfo.AdBreakStartedAt = Date.now();
@@ -2769,9 +2772,6 @@ SOFTWARE.
                 postMessage({ key: 'ReloadPlayer', kind: 'early' });
             }
         } else if (streamInfo.IsShowingAd) {
-            if (!rawAdTags && nativeTail === 'ad') {
-                return serveOriginalDuringAd(originalPlaylist, url, streamInfo, nativeTail);
-            }
             // EarlyAdRelease: every poll of the break served from here, not only the marker-carrying
             // ones, so a released main playlist stays released when the marker leaves first.
             if (EarlyAdRelease) { textStr = applyEarlyAdRelease(textStr, streamInfo, 'main'); }
