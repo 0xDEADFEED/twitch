@@ -4,10 +4,10 @@ A Twitch userscript based on [TwitchAdSolutions VAFT 68.5.82](https://github.com
 
 ## Install in Tampermonkey
 
-1. Disable any other copy of VAFT and reload any open Twitch tabs to clear its page state.
-2. Open [`twitch.user.js`](twitch.user.js) in this repository and copy the full file.
-3. In Tampermonkey, create a new script, replace the editor contents, and save.
-4. Open or reload a Twitch stream. Repeat steps 2–4 when you choose to install a new revision.
+1. Open the [install link](https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js) and confirm the installation in Tampermonkey. This also upgrades the manually installed copy.
+2. Make sure this copy is enabled and disable any other VAFT scripts.
+3. In Tampermonkey settings, enable **Automatic installation** to install future updates without a prompt.
+4. Reload Twitch.
 
 The script runs at document start on HTTPS Twitch pages. It keeps captured Twitch headers in the page script's private state, outside the worker. The worker can request only the fixed playback operation at Twitch's GraphQL endpoint. That request omits browser cookies and rejects redirects. The upstream option to report fake ad completions has been removed.
 
@@ -18,3 +18,7 @@ If the usual backup streams have ads or fail to load, the script gives Twitch's 
 Run `node --test twitch.test.cjs` with Node.js 22 or later. Tests simulate the page and player worker with local data.
 
 The original copyright and MIT license are included in the userscript.
+
+## Publish an update
+
+Increase `@version` in `twitch.user.js` and `twitch.meta.js` together, run the tests, then advance the `release` branch to the tested commit. Tampermonkey checks the version on `release` and downloads the userscript from that same branch.

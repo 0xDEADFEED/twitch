@@ -26,6 +26,13 @@ const twitchWorker = `
 `;
 const authorization = 'OAuth test-value';
 
+test('keeps Tampermonkey update metadata in sync with the install file', () => {
+    const metadata = readFileSync(join(__dirname, 'twitch.meta.js'), 'utf8').replace(/\r\n/g, '\n');
+    const header = userscript.replace(/\r\n/g, '\n').match(/^\/\/ ==UserScript==[\s\S]*?^\/\/ ==\/UserScript==/m);
+    assert.ok(header);
+    assert.equal(metadata.trimEnd(), header[0]);
+});
+
 function startPage(path = '/test_channel', media = new Map(), timers = { setTimeout() {}, clearTimeout() {} }) {
     const location = new URL('https://www.twitch.tv' + path);
     const network = [];
