@@ -110,6 +110,11 @@ function startPage(path = '/test_channel', media = new Map(), timers = { setTime
                 data: { streamPlaybackAccessToken: { value: 'mini-token', signature: 'mini-signature' } }
             }));
         }
+        if (isAndroidSiteTokenRequest({ url, options })) {
+            return new Response(JSON.stringify({
+                data: { streamPlaybackAccessToken: { value: 'android-site-token', signature: 'android-site-signature' } }
+            }));
+        }
         return new Response(JSON.stringify({
             data: { streamPlaybackAccessToken: { value: 'test-stream-token', signature: 'test-signature' } }
         }));
@@ -369,6 +374,55 @@ function isMobileFeedTokenRequest({ url, options }) {
     return url === endpoint && !!options?.body &&
         JSON.parse(options.body).variables?.playerType === 'mobile_feed';
 }
+
+function isAndroidSiteTokenRequest({ url, options }) {
+    if (url !== endpoint || !options?.body) return false;
+    const { playerType, platform } = JSON.parse(options.body).variables ?? {};
+    return playerType === 'site' && platform === 'android';
+}
+
+test('tries the Android app feed only for a signed-in midroll and keeps the codec check', async t => {
+    const androidMaster = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=android-site-signature&token=android-site-token';
+    const androidVariant = 'https://video.example.invalid/android-app/index.m3u8';
+    const androidLive = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/android-app/live.ts';
+    const signedInHeader = 'OAuth ' + 'x'.repeat(30);
+    for (const [scenario, signedIn, preroll, codec, androidHasAds] of [
+        ['signed-in midroll', true, false, 'avc1.4d401e', false],
+        ['signed-out midroll', false, false, 'avc1.4d401e', false],
+        ['signed-in preroll', true, true, 'avc1.4d401e', false],
+        ['codec mismatch', true, false, 'hvc1.1.6.L93.B0', false],
+        ['Android app feed also has ads', true, false, 'avc1.4d401e', true]
+    ]) {
+        await t.test(scenario, async () => {
+            const ad = preroll ? nativeAd.replace('MIDROLL', 'PREROLL') : nativeAd;
+            const browser = startPage('/test_channel', new Map([
+                [playlistUrl, ad], [backupUrl, ad],
+                [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl)], [mobileFeedPlaylistUrl, ad],
+                [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, ad],
+                [androidMaster, backupMaster(androidVariant, codec)], [androidVariant, androidHasAds ? ad : androidLive]
+            ]));
+            if (signedIn) {
+                await browser.page.fetch(endpoint, { headers: { Authorization: signedInHeader } });
+            }
+            const { player } = await browser.startPlayer();
+            player.registerPlaylist(playlistUrl, backupUrl);
+            const canTry = signedIn && !preroll;
+            const canFetchVariant = canTry && codec.startsWith('avc');
+            const canPlay = canFetchVariant && !androidHasAds;
+            assert.equal(await (await player.fetch(playlistUrl)).text(), canPlay ? androidLive : ad);
+            const request = browser.network.find(isAndroidSiteTokenRequest);
+            assert.equal(!!request, canTry);
+            assert.equal(browser.network.some(({ url }) => url === androidVariant), canFetchVariant);
+            if (request) {
+                assert.equal(request.options.headers.Authorization, signedInHeader);
+                assert.equal(request.options.credentials, 'omit');
+                assert.equal(request.options.redirect, 'error');
+                assert.ok(browser.network.indexOf(request) > browser.network.findIndex(isMiniPlayerTokenRequest));
+            }
+            assert.ok(!JSON.stringify(browser.pageMessages).includes(signedInHeader));
+        });
+    }
+});
 
 test('plays native media when the backup also has ads and checks backups at the next break', async () => {
     const media = new Map([
