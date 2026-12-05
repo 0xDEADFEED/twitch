@@ -11,10 +11,22 @@ const twitchBlob = 'blob:https://www.twitch.tv/player';
 const twitchWorker = `
     self.requestToken = () => getAccessToken("test_channel", "site-PS4");
     self.scanPlaylist = (playlist) => stripAdSegments(playlist, false, createStreamInfo("test_channel", "", ""));
+    self.registerPlaylist = (url, backupUrl) => {
+        const info = createStreamInfo("test_channel", "", "");
+        info.Urls[url] = { Resolution: '640x360', FrameRate: 30, Codecs: 'avc1.4d401e' };
+        info.BackupEncodingsM3U8Cache.site = [
+            '#EXTM3U',
+            '#EXT-X-STREAM-INF:RESOLUTION=640x360,FRAME-RATE=30,CODECS="avc1.4d401e"',
+            backupUrl
+        ].join('\\n');
+        StreamInfosByUrl[url] = info;
+        BackupPlayerTypes = ['site'];
+        PreferLowQualityBackup = false;
+    };
 `;
 const authorization = 'OAuth test-value';
 
-function startPage(path = '/test_channel') {
+function startPage(path = '/test_channel', media = new Map()) {
     const location = new URL('https://www.twitch.tv' + path);
     const network = [];
     const blobReads = [];
@@ -76,6 +88,7 @@ function startPage(path = '/test_channel') {
 
     async function fetch(url, options) {
         network.push({ url, options });
+        if (media.has(url)) return new Response(media.get(url));
         return new Response(JSON.stringify({
             data: { streamPlaybackAccessToken: { value: 'test-stream-token' } }
         }));
@@ -229,6 +242,76 @@ test('keeps live media and replaces a marked ad segment in the player worker', a
     assert.equal(browser.network.length, 0);
     await player.fetch(liveSegment);
     assert.equal(browser.network.at(-1).url, liveSegment);
+});
+
+const playlistUrl = 'https://video.example.invalid/native/index.m3u8';
+const backupUrl = 'https://video.example.invalid/backup/index.m3u8';
+const adMediaUrl = 'https://video.example.invalid/native/ad.ts';
+const adPartUrl = 'https://video.example.invalid/native/ad-part.ts';
+const nativeAd = [
+    '#EXTM3U',
+    '#EXT-X-DATERANGE:ID="ad",CLASS="twitch-stitched-ad",START-DATE="2026-12-05T00:00:00Z",DURATION=10,X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"',
+    '#EXTINF:2,live',
+    'previous.ts',
+    '#EXTINF:4,ad',
+    'ad.ts',
+    '#EXT-X-PART:DURATION=0.2,URI="ad-part.ts"'
+].join('\n');
+const cleanNative = '#EXTM3U\n#EXTINF:2,live\ncurrent.ts';
+const cleanBackup = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/backup/live.ts';
+
+test('plays native media when the backup also has ads and checks backups at the next break', async () => {
+    const media = new Map([
+        [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [adMediaUrl, 'original ad media'], [adPartUrl, 'original ad part']
+    ]);
+    const browser = startPage('/test_channel', media);
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+    player.AdSegmentCache.set(adMediaUrl, Date.now());
+    player.AdSegmentCache.set(adPartUrl, Date.now());
+
+    assert.equal(await (await player.fetch(playlistUrl)).text(), nativeAd);
+    assert.equal(await (await player.fetch(adMediaUrl)).text(), 'original ad media');
+    assert.equal(await (await player.fetch(adPartUrl)).text(), 'original ad part');
+    const banner = browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner');
+    assert.equal(banner.usingOriginalPlaylist, true);
+    assert.equal(banner.isStrippingAdSegments, false);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+
+    // Stick to the original session through the break, even if an ad marker drops early.
+    const withoutMarker = nativeAd.split('\n').filter(line => !line.startsWith('#EXT-X-DATERANGE:')).join('\n');
+    media.set(playlistUrl, withoutMarker);
+    media.set(backupUrl, cleanBackup);
+    assert.equal(await (await player.fetch(playlistUrl)).text(), withoutMarker);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+
+    media.set(playlistUrl, cleanNative);
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanNative);
+    media.set(playlistUrl, nativeAd);
+    assert.equal(await (await player.fetch(playlistUrl)).text(), nativeAd);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+
+    media.set(playlistUrl, cleanNative);
+    for (let poll = 0; poll < 3; poll++) {
+        assert.equal(await (await player.fetch(playlistUrl)).text(), cleanNative);
+    }
+    media.set(playlistUrl, nativeAd);
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanBackup);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 2);
+    assert.equal(browser.workerMessages.some(message => message.key === 'ReloadPlayer'), false);
+});
+
+test('keeps using a clean backup when one is available', async () => {
+    const media = new Map([[playlistUrl, nativeAd], [backupUrl, cleanBackup]]);
+    const browser = startPage('/test_channel', media);
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanBackup);
+    const banner = browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner');
+    assert.equal(banner.activeBackupPlayerType, 'site');
+    assert.equal(banner.usingOriginalPlaylist, false);
 });
 
 test('continues blocking replay ad requests on the known ad hosts', async () => {

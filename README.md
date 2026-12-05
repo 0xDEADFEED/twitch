@@ -11,6 +11,8 @@ A Twitch userscript based on [TwitchAdSolutions VAFT 68.5.82](https://github.com
 
 The script runs at document start on HTTPS Twitch pages. It keeps captured Twitch headers in the page script's private state, outside the worker. The worker can request only the fixed playback operation at Twitch's GraphQL endpoint. That request omits browser cookies and rejects redirects. The upstream option to report fake ad completions has been removed.
 
+If Twitch serves ads on the main stream and the backup search finds no playable live video, the script plays the original Twitch stream for that break. You may see a Twitch ad while it keeps the player running. The next break tries the backups again.
+
 ## Test
 
 Run `node --test twitch.test.cjs` with Node.js 22 or later. Tests simulate the page and player worker with local data.

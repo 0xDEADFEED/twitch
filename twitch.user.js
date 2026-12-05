@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.0
+// @version      1.0.1
 // @description  Block Twitch video ads with local, manually installed updates
 // @downloadURL  none
 // @match        https://*.twitch.tv/*
@@ -222,6 +222,7 @@ SOFTWARE.
             IsUsingModifiedM3U8: false,
             // Ad-break state
             IsShowingAd: false,
+            UseOriginalPlaylistDuringAd: false,
             IsMidroll: false,
             AdBreakStartedAt: 0,
             PodLength: 1,
@@ -524,6 +525,8 @@ SOFTWARE.
                     ${getDeclaredAdWindow.toString()}
                     ${getLiveMarkerAdOver.toString()}
                     ${getHeldAdSegmentUrls.toString()}
+                    ${getPlaylistTailKind.toString()}
+                    ${serveOriginalDuringAd.toString()}
                     ${earlyReleasePlaylist.toString()}
                     ${applyEarlyAdRelease.toString()}
                     ${reportUnmarkedAdSegments.toString()}
@@ -642,6 +645,7 @@ SOFTWARE.
                 this.addEventListener('message', (e) => {
                     if (e.data.key == 'UpdateAdBlockBanner') {
                         playerBufferState.lastWorkerPollAt = Date.now();
+                        playerBufferState.usingOriginalPlaylist = !!e.data.usingOriginalPlaylist;
                         updateAdblockBanner(e.data);
                         // Every backup type had ads this break, so the worker holds one (AllBackupsAdLadenAt). The stall reloads below read this: a reload opens a fresh session with its own ad.
                         playerBufferState.allBackupsAdLaden = !!(e.data.hasAds && e.data.allBackupsAdLaden);
@@ -847,7 +851,9 @@ SOFTWARE.
                         const processAfter = async function(response) {
                             if (response.status === 200) {
                                 const rawText = await response.text();
-                                const processedText = removeClientSideAdSlotMarkers(await processM3U8(url, rawText, realFetch));
+                                const playlist = await processM3U8(url, rawText, realFetch);
+                                const processedText = StreamInfosByUrl[url]?.UseOriginalPlaylistDuringAd
+                                    ? playlist : removeClientSideAdSlotMarkers(playlist);
                                 if (CapturePlaylists) {
                                     // Report a failure once instead of swallowing it. A bare
                                     // `catch {}` here is exactly how v68.5.35's missing blob entry
@@ -1901,6 +1907,46 @@ SOFTWARE.
         }
         return fallbackClosestUrl;
     }
+    function getPlaylistTailKind(playlist) {
+        const lines = playlist.trimEnd().split(/\r?\n/);
+        for (let i = lines.length - 2; i >= 0; i--) {
+            if (!lines[i].startsWith('#EXTINF:')) continue;
+            const uri = lines[i + 1].trim();
+            if (!uri || uri.startsWith('#')) continue;
+            return lines[i].includes(',live') && !AdSegmentURLPatterns.some(pattern => uri.includes(pattern))
+                ? 'live' : 'ad';
+        }
+        return null;
+    }
+    function serveOriginalDuringAd(playlist, url, streamInfo, tailKind) {
+        if (!streamInfo.UseOriginalPlaylistDuringAd) {
+            console.log('[AD DEBUG] No playable backup at the live edge. Playing the original Twitch stream for this ad break.');
+            streamInfo.UseOriginalPlaylistDuringAd = true;
+            streamInfo.IsStrippingAdSegments = false;
+            streamInfo.ConsecutiveAllStrippedPolls = 0;
+            streamInfo.ActiveBackupPlayerType = null;
+        }
+        streamInfo.CleanPlaylistCount = 0;
+        streamInfo.PendingAdEndAt = 0;
+        // The worker may already have cached some of this playlist's media as ads.
+        // Allow those segments and their low-latency parts to load normally.
+        for (const line of playlist.split(/\r?\n/)) {
+            const ref = line.startsWith('#EXT-X-TWITCH-PREFETCH:')
+                ? line.slice('#EXT-X-TWITCH-PREFETCH:'.length)
+                : line.startsWith('#') ? line.match(UriAttributeRegex)?.[1] : line;
+            const uri = ref?.trim();
+            if (!uri) continue;
+            AdSegmentCache.delete(uri);
+            try { AdSegmentCache.delete(new URL(uri, url).href); } catch {}
+        }
+        postMessage({
+            key: 'UpdateAdBlockBanner',
+            hasAds: tailKind !== 'live',
+            usingOriginalPlaylist: true,
+            isStrippingAdSegments: false
+        });
+        return playlist;
+    }
     // Core ad-blocking logic: detect ads in m3u8, fetch backup streams, strip ad segments
     async function processM3U8(url, textStr, realFetch) {
         const streamInfo = StreamInfosByUrl[url];
@@ -1931,6 +1977,12 @@ SOFTWARE.
             }
         }
         const rawAdTags = hasAdTags(textStr) || SimulatedAdsDepth > 0;
+        const originalPlaylist = textStr;
+        const nativeTail = rawAdTags || streamInfo.IsShowingAd ? getPlaylistTailKind(textStr) : null;
+        if (streamInfo.UseOriginalPlaylistDuringAd &&
+            (rawAdTags || nativeTail !== 'live' || getHeldAdSegmentUrls(textStr).length > 0)) {
+            return serveOriginalDuringAd(textStr, url, streamInfo, nativeTail);
+        }
         if (!rawAdTags && !streamInfo.IsShowingAd) {
             reportUnmarkedAdSegments(textStr);
         }
@@ -2130,6 +2182,7 @@ SOFTWARE.
             }
             const currentResolution = streamInfo.Urls[url];
             if (!currentResolution) {
+                if (nativeTail === 'ad') return serveOriginalDuringAd(originalPlaylist, url, streamInfo, nativeTail);
                 console.log('Ads will leak due to missing resolution info for this stream');
                 return stripAdSegments(textStr, false, streamInfo);
             }
@@ -2166,11 +2219,13 @@ SOFTWARE.
             // been stuck in all-stripped state for too long (~8s), fall through to backup
             // search. Gives heavy-SSAI channels a way out of the sticky freeze by trying
             // Source backups + autoplay fallback instead of sitting in recovery loop.
-            if (PreferLowQualityBackup && streamInfo.CsaiOnlyThisBreak && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= 4) {
+            if (streamInfo.CsaiOnlyThisBreak && (nativeTail === 'ad' ||
+                (PreferLowQualityBackup && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= 4))) {
                 const stuckPolls = streamInfo.ConsecutiveAllStrippedPolls;
                 const recoveryCacheSize = streamInfo.RecoverySegments?.length || 0;
                 const earlyReloadInfo = (streamInfo.EarlyReloadCount || 0) + '/' + Math.max(1, streamInfo.PodLength || 1);
-                console.log('[AD DEBUG] Sticky CSAI escape hatch — stuck ' + stuckPolls + ' polls (~' + (stuckPolls * 2) + 's), EarlyReloadCount=' + earlyReloadInfo + ', recovery cache=' + recoveryCacheSize + ' segments, falling through to backup search');
+                const reason = nativeTail === 'ad' ? 'ad at the live edge' : 'stuck for ' + stuckPolls + ' polls';
+                console.log('[AD DEBUG] Sticky CSAI escape hatch — ' + reason + ', EarlyReloadCount=' + earlyReloadInfo + ', recovery cache=' + recoveryCacheSize + ' segments, falling through to backup search');
                 streamInfo.CsaiOnlyThisBreak = false;
                 streamInfo.EscapeHatchFired = true;
             }
@@ -2230,7 +2285,7 @@ SOFTWARE.
             // MediaSource mixing from strip activity (no BLANK_MP4 injection, no recovery
             // segment replay), which users report produces fewer loading circles. Cost: extra
             // fetches on every ad break (token requests for each backup type tried).
-            if (!hasNonLiveSegment && !streamInfo.IsUsingModifiedM3U8 && !BackupSwapFirst) {
+            if (!hasNonLiveSegment && nativeTail !== 'ad' && !streamInfo.IsUsingModifiedM3U8 && !BackupSwapFirst) {
                 streamInfo.CsaiOnlyThisBreak = true;// Mark break as confirmed CSAI so subsequent polls stay on the fast path
                 console.log('[AD DEBUG] CSAI fast path — all segments live, skipping backup search');
                 if (IsAdStrippingEnabled) {
@@ -2565,6 +2620,14 @@ SOFTWARE.
                     backupM3u8 = fallbackM3u8;
                 }
             }
+            // Another poll may have already chosen the original playlist while this search ran.
+            if (streamInfo.UseOriginalPlaylistDuringAd) {
+                return serveOriginalDuringAd(originalPlaylist, url, streamInfo, nativeTail);
+            }
+            if (streamInfo.IsShowingAd && (!backupM3u8 || getPlaylistTailKind(backupM3u8) !== 'live')) {
+                if (nativeTail === 'ad') return serveOriginalDuringAd(originalPlaylist, url, streamInfo, nativeTail);
+                if (nativeTail === 'live') backupM3u8 = null;
+            }
             // Stale-commit guard: multiple processM3U8 calls can be in flight concurrently for
             // the same streamInfo (one per m3u8 poll). If this backup search started during the
             // ad break but completed AFTER a later poll already ran the end-of-break reset
@@ -2685,6 +2748,9 @@ SOFTWARE.
                 postMessage({ key: 'ReloadPlayer', kind: 'early' });
             }
         } else if (streamInfo.IsShowingAd) {
+            if (!rawAdTags && nativeTail === 'ad') {
+                return serveOriginalDuringAd(originalPlaylist, url, streamInfo, nativeTail);
+            }
             // EarlyAdRelease: every poll of the break served from here, not only the marker-carrying
             // ones, so a released main playlist stays released when the marker leaves first.
             if (EarlyAdRelease) { textStr = applyEarlyAdRelease(textStr, streamInfo, 'main'); }
@@ -2833,6 +2899,7 @@ SOFTWARE.
                     streamInfo.ConsecutiveZeroStripBreaks = 0;
                 }
                 streamInfo.IsShowingAd = false;
+                streamInfo.UseOriginalPlaylistDuringAd = false;
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
                 streamInfo.ActiveBackupPlayerType = null;
@@ -2973,7 +3040,8 @@ SOFTWARE.
         postMessage({
             key: 'UpdateAdBlockBanner',
             isMidroll: streamInfo.IsMidroll,
-            hasAds: streamInfo.IsShowingAd,
+            hasAds: streamInfo.IsShowingAd && !streamInfo.UseOriginalPlaylistDuringAd,
+            usingOriginalPlaylist: streamInfo.UseOriginalPlaylistDuringAd,
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
             numStrippedAdSegments: streamInfo.NumStrippedAdSegments,
             activeBackupPlayerType: streamInfo.ActiveBackupPlayerType,
@@ -3105,6 +3173,7 @@ SOFTWARE.
         loggedPauseIntent: false,
         weJustPaused: 0,
         allBackupsAdLaden: false,// worker is holding an ad-laden backup: every type had ads this break
+        usingOriginalPlaylist: false,
         loggedAdLadenStallSkip: false,
         inAdBreak: false,
         vaftEverUnmuted: false
@@ -3457,7 +3526,7 @@ SOFTWARE.
         // Confirm the playhead is genuinely frozen — no advance for 3 monitor ticks AND readyState < 3
         // (starved) — then seek past the buffered hole. Live-only + confirmed-frozen, so it can't skip
         // VOD content or fire while the player is still progressing.
-        if (playerBufferState.inAdBreak && !isActivelyStrippingAds && !DisableInAdGapSeek && playerForMonitoringBuffering
+        if (playerBufferState.inAdBreak && !playerBufferState.usingOriginalPlaylist && !isActivelyStrippingAds && !DisableInAdGapSeek && playerForMonitoringBuffering
             && playerForMonitoringBuffering.state?.props?.content?.type === 'live') {
             try {
                 const v = playerForMonitoringBuffering.player?.getHTMLVideoElement?.();
@@ -3710,7 +3779,7 @@ SOFTWARE.
     }
     // Hide Twitch's ad break / Turbo promo / stream display ad overlays when we're already blocking ads
     function hideTwitchAdOverlays() {
-        if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) return;
+        if (playerBufferState.usingOriginalPlaylist || !cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) return;
         // Hide stream display ad (SDA) wrapper
         const sdaElements = document.querySelectorAll('[data-test-selector="sda-wrapper"]');
         for (let i = 0; i < sdaElements.length; i++) {
@@ -3820,6 +3889,7 @@ SOFTWARE.
         }
     }
     function updateAdblockBanner(data) {
+        isActivelyStrippingAds = !!data.isStrippingAdSegments;
         if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) {
             cachedPlayerRootDiv = document.querySelector('.video-player');
         }
@@ -3836,8 +3906,8 @@ SOFTWARE.
                 playerRootDiv.appendChild(adBlockDiv);
             }
             if (adBlockDiv != null) {
-                isActivelyStrippingAds = data.isStrippingAdSegments;
-                const bannerText = 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '') + (data.activeBackupPlayerType ? ' (' + data.activeBackupPlayerType + ')' : '');// + (data.numStrippedAdSegments > 0 ? ` (${data.numStrippedAdSegments})` : '');
+                const bannerText = data.usingOriginalPlaylist ? 'Playing Twitch ad to keep playback going'
+                    : 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '') + (data.activeBackupPlayerType ? ' (' + data.activeBackupPlayerType + ')' : '');
                 if (adBlockDiv.P.textContent !== bannerText) { adBlockDiv.P.textContent = bannerText; }
                 adBlockDiv.style.display = data.hasAds && playerBufferState.isLive ? 'block' : 'none';
             }
