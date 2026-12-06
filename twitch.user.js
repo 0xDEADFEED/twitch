@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.7
+// @version      1.0.8
 // @description  Block Twitch video ads using backup streams
 // @updateURL    https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.meta.js
 // @downloadURL  https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js
@@ -2465,17 +2465,20 @@ SOFTWARE.
                     playerTypesToTry.push(streamInfo.LastCommittedBackupPlayerType);
                 }
             }
-            const extraBackupTypes = ['mobile_feed-android', 'picture-by-picture'];
-            if (streamInfo.IsMidroll) extraBackupTypes.push('site-android');
+            const preferredBackupTypes = ['mobile_feed-android', 'picture-by-picture'];
+            const extraBackupTypes = streamInfo.IsMidroll ? [...preferredBackupTypes, 'site-android'] : preferredBackupTypes;
             const extraBackupBudgetMs = 3000;
             const activeBackup = streamInfo.ActiveBackupPlayerType;
             const usingExtraBackup = extraBackupTypes.includes(activeBackup);
-            const tryExtraBackups = nativeTail === 'ad' || usingExtraBackup;
-            if (tryExtraBackups) {
-                playerTypesToTry.push(...extraBackupTypes.filter(type => type !== activeBackup));
-                // Reuse a working session until the current break ends.
-                if (usingExtraBackup) playerTypesToTry.unshift(activeBackup);
+            const allowAdLadenBackups = nativeTail !== 'ad' && !usingExtraBackup;
+            // The marker can precede ad media at the live edge. Probe the preferred
+            // feeds now so a clean one can take over before we strip the playlist.
+            playerTypesToTry.unshift(...preferredBackupTypes.filter(type => type !== activeBackup));
+            if (streamInfo.IsMidroll && activeBackup !== 'site-android') {
+                playerTypesToTry.push('site-android');
             }
+            // Keep a working session through the current break.
+            if (usingExtraBackup) playerTypesToTry.unshift(activeBackup);
             const readPlaylist = async response => ({
                 status: response.status,
                 text: response.status === 200 ? await response.text() : null
@@ -2483,6 +2486,7 @@ SOFTWARE.
             for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
                 const playerType = playerTypesToTry[playerTypeIndex];
                 const isExtraBackup = extraBackupTypes.includes(playerType);
+                const allowAdLadenCandidate = allowAdLadenBackups && !isExtraBackup;
                 const deadline = isExtraBackup ? Date.now() + extraBackupBudgetMs : Infinity;
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);
@@ -2585,7 +2589,7 @@ SOFTWARE.
                                         fallbackM3u8 = m3u8Text;
                                     }
                                     const hasMarkers = hasAdTags(m3u8Text);
-                                    const playable = !tryExtraBackups || getPlaylistTailKind(m3u8Text) === 'live';
+                                    const playable = allowAdLadenCandidate || getPlaylistTailKind(m3u8Text) === 'live';
                                     const clean = !hasMarkers && playable && (!isExtraBackup || getHeldAdSegmentUrls(m3u8Text).length === 0);
                                     if (!clean && playerType === 'site-android') {
                                         const reason = hasMarkers ? 'ad markers present'
@@ -2594,7 +2598,7 @@ SOFTWARE.
                                     }
                                     const lastCandidate = playerTypeIndex === playerTypesToTry.length - 1;
                                     if ((clean && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) ||
-                                        (!tryExtraBackups && !fallbackM3u8 && lastCandidate)) {
+                                        (allowAdLadenCandidate && !fallbackM3u8 && lastCandidate)) {
                                         if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && !hasAdTags(m3u8Text)) {
                                             const prevType = streamInfo.LastCommittedBackupPlayerType;
                                             if (prevType && prevType !== playerType) {
@@ -2619,7 +2623,7 @@ SOFTWARE.
                                             console.log('[AD DEBUG] Backup stream (' + playerType + ') also has ads');
                                         }
                                     }
-                                    if (!tryExtraBackups && (isFullyCachedPlayerType || isDoingMinimalRequests)) {
+                                    if (allowAdLadenCandidate && (isFullyCachedPlayerType || isDoingMinimalRequests)) {
                                         backupPlayerType = playerType;
                                         backupM3u8 = m3u8Text;
                                         break;
@@ -2630,7 +2634,7 @@ SOFTWARE.
                                     // caused the v58 freeze regression (issue #112) because the strip+recovery
                                     // loop would engage even when a clean alternate was available on another
                                     // player type.
-                                    if (!tryExtraBackups && hasMarkers && lastCandidate) {
+                                    if (allowAdLadenCandidate && hasMarkers && lastCandidate) {
                                         if (!holdingLastResort) {
                                             console.log('[AD DEBUG] All backup player types ad-laden — taking ' + playerType + ' as last-resort fallback, holding it for 20s instead of searching every poll');
                                             streamInfo.AllBackupsAdLadenAt = Date.now();
@@ -2653,7 +2657,7 @@ SOFTWARE.
                     }
                 }
             }
-            if (!tryExtraBackups && !backupM3u8 && fallbackM3u8) {
+            if (allowAdLadenBackups && !backupM3u8 && fallbackM3u8) {
                 // Don't fall back to a type we've already marked contaminated this break.
                 // Without this guard, when all Source types go ad-laden mid-break the iteration
                 // ends with no clean commit AND fallbackM3u8 still pointing at FallbackPlayerType's

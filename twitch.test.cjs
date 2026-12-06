@@ -347,6 +347,8 @@ const nativeAd = [
     'ad.ts',
     '#EXT-X-PART:DURATION=0.2,URI="ad-part.ts"'
 ].join('\n');
+const announcedAdPlaylist = nativeAd.split('\n').slice(0, 4).join('\n');
+const earlyAdPlaylist = nativeAd + '\n#EXTINF:2,live\nnewest.ts';
 const cleanNative = '#EXTM3U\n#EXTINF:2,live\ncurrent.ts';
 const cleanBackup = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/backup/live.ts';
 const backupMasterUrl = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=test-signature&token=test-stream-token';
@@ -468,12 +470,12 @@ test('plays native media when the backup also has ads and checks backups at the 
     media.set(playlistUrl, nativeAd);
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanBackup);
     assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, initialBackupProbes + 1);
-    assert.equal(browser.network.filter(({ url }) => url === mobileFeedPlaylistUrl).length, 1);
-    assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 1);
+    assert.equal(browser.network.filter(({ url }) => url === mobileFeedPlaylistUrl).length, 2);
+    assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 2);
     assert.equal(browser.workerMessages.some(message => message.key === 'ReloadPlayer'), false);
 });
 
-test('keeps using a clean backup when one is available', async () => {
+test('tries a regular backup when neither preferred feed is ready', async () => {
     const media = new Map([[playlistUrl, nativeAd], [backupUrl, cleanBackup]]);
     const browser = startPage('/test_channel', media);
     const { player } = await browser.startPlayer();
@@ -483,15 +485,17 @@ test('keeps using a clean backup when one is available', async () => {
     const banner = browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner');
     assert.equal(banner.activeBackupPlayerType, 'site');
     assert.equal(banner.usingOriginalPlaylist, false);
-    assert.equal(browser.network.some(isMobileFeedTokenRequest), false);
-    assert.equal(browser.network.some(isMiniPlayerTokenRequest), false);
+    const normalProbe = browser.network.findIndex(({ url }) => url === backupUrl);
+    const mobileProbe = browser.network.findIndex(isMobileFeedTokenRequest);
+    const miniProbe = browser.network.findIndex(isMiniPlayerTokenRequest);
+    assert.ok(mobileProbe >= 0 && mobileProbe < miniProbe && miniProbe < normalProbe);
 });
 
 test('uses the codec-compatible Android mobile feed before probing the mini-player', async () => {
     const resolution = '1920x1080';
     const codec = 'avc1.64002a';
     const media = new Map([
-        [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [playlistUrl, announcedAdPlaylist], [backupUrl, cleanBackup],
         [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl, codec, resolution)],
         [mobileFeedPlaylistUrl, cleanMobileFeed],
         [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, cleanMini]
@@ -505,16 +509,18 @@ test('uses the codec-compatible Android mobile feed before probing the mini-play
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMobileFeed);
     const normalProbe = browser.network.findIndex(({ url }) => url === backupUrl);
     const mobileFeedProbe = browser.network.findIndex(isMobileFeedTokenRequest);
-    assert.ok(normalProbe >= 0 && mobileFeedProbe > normalProbe);
+    assert.equal(normalProbe, -1);
+    assert.ok(mobileFeedProbe >= 0);
     assert.equal(JSON.parse(browser.network[mobileFeedProbe].options.body).variables.platform, 'android');
     assert.equal(browser.network.some(isMiniPlayerTokenRequest), false);
     assert.equal(stream.ActiveBackupPlayerType, 'mobile_feed-android');
     assert.equal(stream.PinnedBackupPlayerType, null);
+    assert.equal(browser.workerMessages.some(message => message.isStrippingAdSegments === true), false);
 
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMobileFeed);
     assert.equal(browser.network.filter(isMobileFeedTokenRequest).length, 1);
     assert.equal(browser.network.filter(({ url }) => url === mobileFeedPlaylistUrl).length, 2);
-    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 0);
 });
 
 test('keeps using the clean Android feed when the ad marker disappears before the ad media', async () => {
@@ -541,7 +547,7 @@ test('keeps using the clean Android feed when the ad marker disappears before th
 
 test('skips a codec-incompatible Android mobile feed and keeps the clean mini-player session', async () => {
     const media = new Map([
-        [playlistUrl, nativeAd], [backupUrl, nativeAd],
+        [playlistUrl, earlyAdPlaylist], [backupUrl, cleanBackup],
         [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl, 'hvc1.1.6.L93.B0')],
         [mobileFeedPlaylistUrl, cleanMobileFeed],
         [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, cleanMini]
@@ -554,18 +560,40 @@ test('skips a codec-incompatible Android mobile feed and keeps the clean mini-pl
     const normalProbe = browser.network.findIndex(({ url }) => url === backupUrl);
     const mobileFeedProbe = browser.network.findIndex(isMobileFeedTokenRequest);
     const miniProbe = browser.network.findIndex(isMiniPlayerTokenRequest);
-    assert.ok(normalProbe >= 0 && mobileFeedProbe > normalProbe && miniProbe > mobileFeedProbe);
+    assert.equal(normalProbe, -1);
+    assert.ok(mobileFeedProbe >= 0 && miniProbe > mobileFeedProbe);
     assert.equal(browser.network.some(({ url }) => url === mobileFeedPlaylistUrl), false);
     assert.equal(browser.network[miniProbe].options.redirect, 'error');
     assert.equal(JSON.parse(browser.network[miniProbe].options.body).variables.platform, 'web');
     assert.equal(player.StreamInfosByUrl[playlistUrl].PinnedBackupPlayerType, null);
     assert.equal(browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner').activeBackupPlayerType, 'picture-by-picture');
+    assert.equal(browser.workerMessages.some(message => message.isStrippingAdSegments === true), false);
 
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMini);
     assert.equal(browser.network.filter(isMobileFeedTokenRequest).length, 1);
     assert.equal(browser.network.filter(isMiniPlayerTokenRequest).length, 1);
     assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 2);
-    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 1);
+    assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, 0);
+});
+
+test('strips the early playlist after both preferred feeds return ads', async () => {
+    const media = new Map([
+        [playlistUrl, earlyAdPlaylist], [backupUrl, nativeAd],
+        [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl)], [mobileFeedPlaylistUrl, nativeAd],
+        [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, nativeAd]
+    ]);
+    const browser = startPage('/test_channel', media);
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+    const playlist = await (await player.fetch(playlistUrl)).text();
+    assert.ok(playlist.includes('newest.ts'));
+    const banner = browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner');
+    assert.equal(banner.isStrippingAdSegments, true);
+    assert.equal(banner.activeBackupPlayerType, null);
+    assert.equal(banner.usingOriginalPlaylist, false);
+    const mobileProbe = browser.network.findIndex(({ url }) => url === mobileFeedPlaylistUrl);
+    const miniProbe = browser.network.findIndex(({ url }) => url === miniPlaylistUrl);
+    assert.ok(mobileProbe >= 0 && miniProbe > mobileProbe);
 });
 
 test('plays the original stream when the mini-player uses an incompatible codec', async () => {
