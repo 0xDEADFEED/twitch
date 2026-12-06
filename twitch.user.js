@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.8
+// @version      1.0.9
 // @description  Block Twitch video ads using backup streams
 // @updateURL    https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.meta.js
 // @downloadURL  https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js
@@ -119,6 +119,7 @@ SOFTWARE.
         // rewrite alone saves ~200 regex compilations per second.
         scope.TwitchAdUrlRewriteRegex = /(X-TV-TWITCH-AD(?:-[A-Z]+)*-URLS?=")[^"]*(")/g;
         scope.UriAttributeRegex = /URI="([^"]+)"/;
+        scope.PreferredBackupPlayerTypes = ['mobile_feed-android', 'picture-by-picture', 'dashboard', 'channel_home_live'];
         scope.BackupPlayerTypes = [
             // 'site' playerType on platform ps4 rather than web. chardido/twizen-adblock measured
             // it clean at full quality on 41/41 channels with active PREROLLS (2026-11-26) where
@@ -2465,15 +2466,14 @@ SOFTWARE.
                     playerTypesToTry.push(streamInfo.LastCommittedBackupPlayerType);
                 }
             }
-            const preferredBackupTypes = ['mobile_feed-android', 'picture-by-picture'];
-            const extraBackupTypes = streamInfo.IsMidroll ? [...preferredBackupTypes, 'site-android'] : preferredBackupTypes;
+            const extraBackupTypes = streamInfo.IsMidroll ? [...PreferredBackupPlayerTypes, 'site-android'] : PreferredBackupPlayerTypes;
             const extraBackupBudgetMs = 3000;
             const activeBackup = streamInfo.ActiveBackupPlayerType;
             const usingExtraBackup = extraBackupTypes.includes(activeBackup);
             const allowAdLadenBackups = nativeTail !== 'ad' && !usingExtraBackup;
             // The marker can precede ad media at the live edge. Probe the preferred
             // feeds now so a clean one can take over before we strip the playlist.
-            playerTypesToTry.unshift(...preferredBackupTypes.filter(type => type !== activeBackup));
+            playerTypesToTry.unshift(...PreferredBackupPlayerTypes.filter(type => type !== activeBackup));
             if (streamInfo.IsMidroll && activeBackup !== 'site-android') {
                 playerTypesToTry.push('site-android');
             }
@@ -4014,7 +4014,10 @@ SOFTWARE.
                 playerRootDiv.appendChild(adBlockDiv);
             }
             if (adBlockDiv != null) {
-                const backupLabels = { 'mobile_feed-android': 'mobile feed', 'picture-by-picture': 'mini-player', 'site-android': 'Android app' };
+                const backupLabels = {
+                    'mobile_feed-android': 'mobile feed', 'picture-by-picture': 'mini-player',
+                    dashboard: 'dashboard', channel_home_live: 'channel home', 'site-android': 'Android app'
+                };
                 const backupLabel = backupLabels[data.activeBackupPlayerType] ?? data.activeBackupPlayerType;
                 const bannerText = data.usingOriginalPlaylist ? 'Playing Twitch ad to keep playback going'
                     : 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '') + (backupLabel ? ' (' + backupLabel + ')' : '');
@@ -4499,7 +4502,8 @@ SOFTWARE.
             }
         };
         const controller = new AbortController();
-        const isExtraBackup = isAndroidSite || playerType === 'picture-by-picture' || (playerType === 'mobile_feed' && platform === 'android');
+        const backupType = platform === 'web' ? playerType : playerType + '-' + platform;
+        const isExtraBackup = isAndroidSite || PreferredBackupPlayerTypes.includes(backupType);
         const timeoutId = setTimeout(() => controller.abort(), isExtraBackup ? 3000 : 5000);
         try {
             // Only the page closure holds captured credentials. Workers provide playback

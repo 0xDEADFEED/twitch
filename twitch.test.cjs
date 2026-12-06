@@ -115,6 +115,12 @@ function startPage(path = '/test_channel', media = new Map(), timers = { setTime
                 data: { streamPlaybackAccessToken: { value: 'android-site-token', signature: 'android-site-signature' } }
             }));
         }
+        const extraPlayerType = getDashboardOrChannelHomeType({ url, options });
+        if (extraPlayerType) {
+            return new Response(JSON.stringify({
+                data: { streamPlaybackAccessToken: { value: extraPlayerType + '-token', signature: extraPlayerType + '-signature' } }
+            }));
+        }
         return new Response(JSON.stringify({
             data: { streamPlaybackAccessToken: { value: 'test-stream-token', signature: 'test-signature' } }
         }));
@@ -382,6 +388,63 @@ function isAndroidSiteTokenRequest({ url, options }) {
     const { playerType, platform } = JSON.parse(options.body).variables ?? {};
     return playerType === 'site' && platform === 'android';
 }
+
+function getDashboardOrChannelHomeType({ url, options }) {
+    if (url !== endpoint || !options?.body) return null;
+    const playerType = JSON.parse(options.body).variables?.playerType;
+    return ['dashboard', 'channel_home_live'].includes(playerType) ? playerType : null;
+}
+
+test('checks dashboard and channel home before stripping or falling back to the original ad', async t => {
+    const dashboardUrl = 'https://video.example.invalid/dashboard/index.m3u8';
+    const channelHomeUrl = 'https://video.example.invalid/channel-home/index.m3u8';
+    const masterUrl = type => 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=' + type + '-signature&token=' + type + '-token';
+    const dashboardLive = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/dashboard/live.ts';
+    const channelHomeLive = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/channel-home/live.ts';
+    for (const scenario of [
+        { name: 'clean dashboard takes priority', original: announcedAdPlaylist, expected: dashboardLive, active: 'dashboard' },
+        { name: 'channel home takes over after a dashboard codec mismatch', original: earlyAdPlaylist,
+            dashboardCodec: 'hvc1.1.6.L93.B0', expected: channelHomeLive, active: 'channel_home_live' },
+        { name: 'both carry ads at the live edge', original: nativeAd, dashboardHasAds: true, channelHomeHasAds: true, expected: nativeAd, active: null },
+        { name: 'both carry ads while the original still has live segments', original: earlyAdPlaylist,
+            dashboardHasAds: true, channelHomeHasAds: true, active: null }
+    ]) {
+        await t.test(scenario.name, async () => {
+            const media = new Map([
+                [playlistUrl, scenario.original], [backupUrl, nativeAd],
+                [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl)], [mobileFeedPlaylistUrl, nativeAd],
+                [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, nativeAd],
+                [masterUrl('dashboard'), backupMaster(dashboardUrl, scenario.dashboardCodec)],
+                [dashboardUrl, scenario.dashboardHasAds ? nativeAd : dashboardLive],
+                [masterUrl('channel_home_live'), backupMaster(channelHomeUrl)],
+                [channelHomeUrl, scenario.channelHomeHasAds ? nativeAd : channelHomeLive]
+            ]);
+            const browser = startPage('/test_channel', media);
+            const { player } = await browser.startPlayer();
+            player.registerPlaylist(playlistUrl, backupUrl);
+
+            const served = await (await player.fetch(playlistUrl)).text();
+            if (scenario.expected) assert.equal(served, scenario.expected);
+            else assert.ok(served.includes('newest.ts'));
+            const banner = browser.workerMessages.findLast(message => message.key === 'UpdateAdBlockBanner');
+            assert.equal(banner.activeBackupPlayerType ?? null, scenario.active);
+            assert.equal(!!banner.usingOriginalPlaylist, scenario.original === nativeAd);
+            assert.equal(!!banner.isStrippingAdSegments, !scenario.expected);
+
+            const tried = browser.network.map(getDashboardOrChannelHomeType).filter(Boolean);
+            assert.deepEqual(tried, scenario.active === 'dashboard' ? ['dashboard'] : ['dashboard', 'channel_home_live']);
+            const miniProbe = browser.network.findIndex(isMiniPlayerTokenRequest);
+            const dashboardProbe = browser.network.findIndex(request => getDashboardOrChannelHomeType(request) === 'dashboard');
+            assert.ok(miniProbe >= 0 && dashboardProbe > miniProbe);
+            assert.equal(browser.network.some(({ url }) => url === dashboardUrl), !scenario.dashboardCodec);
+            for (const request of browser.network.filter(getDashboardOrChannelHomeType)) {
+                assert.equal(JSON.parse(request.options.body).variables.platform, 'web');
+                assert.equal(request.options.redirect, 'error');
+                assert.equal(request.options.credentials, 'omit');
+            }
+        });
+    }
+});
 
 test('tries the Android app feed only for a signed-in midroll and keeps the codec check', async t => {
     const androidMaster = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=android-site-signature&token=android-site-token';
