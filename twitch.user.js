@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.9
+// @version      1.0.10
 // @description  Block Twitch video ads using backup streams
 // @updateURL    https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.meta.js
 // @downloadURL  https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js
@@ -225,6 +225,7 @@ SOFTWARE.
             // Ad-break state
             IsShowingAd: false,
             UseOriginalPlaylistDuringAd: false,
+            MidrollRecovery: null,
             IsMidroll: false,
             AdBreakStartedAt: 0,
             PodLength: 1,
@@ -528,6 +529,8 @@ SOFTWARE.
                     ${getLiveMarkerAdOver.toString()}
                     ${getHeldAdSegmentUrls.toString()}
                     ${getPlaylistTailKind.toString()}
+                    ${getDatedPlaylistWindow.toString()}
+                    ${recheckMidrollBackup.toString()}
                     ${serveOriginalDuringAd.toString()}
                     ${earlyReleasePlaylist.toString()}
                     ${applyEarlyAdRelease.toString()}
@@ -1925,9 +1928,79 @@ SOFTWARE.
         }
         return null;
     }
+    // Compare presentation times across sessions. Media sequence numbers are local to each playlist.
+    function getDatedPlaylistWindow(playlist) {
+        let start = null, end = null, lastStart = null, next = null, duration = 0;
+        for (const line of playlist.split(/\r?\n/)) {
+            if (line === '#EXT-X-DISCONTINUITY' || line === '#EXT-X-GAP') {
+                start = end = next = null;
+                duration = 0;
+            } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                next = Date.parse(line.slice('#EXT-X-PROGRAM-DATE-TIME:'.length));
+                if (!Number.isFinite(next)) return null;
+            } else if (line.startsWith('#EXTINF:')) {
+                duration = Number(line.slice(8).split(',')[0]) * 1000;
+                if (!Number.isFinite(duration) || duration <= 0) return null;
+            } else if (line && !line.startsWith('#') && duration > 0) {
+                const at = next ?? end;
+                if (at !== null) {
+                    if (end === null || Math.abs(at - end) > 250) start = at;
+                    lastStart = at;
+                    end = at + duration;
+                }
+                next = null;
+                duration = 0;
+            }
+        }
+        return end === null ? null : { start, end, lastStart };
+    }
+    function recheckMidrollBackup(streamInfo, url, nativePlaylist, realFetch) {
+        const state = streamInfo.MidrollRecovery;
+        if (!state) return null;
+        const now = Date.now();
+        const ready = state.ready;
+        const resolution = streamInfo.Urls[url];
+        const matches = candidate => candidate.url === url && resolution &&
+            candidate.codec === videoCodecFamily(resolution.Codecs);
+        if (ready && matches(ready.candidate)) {
+            state.ready = null;
+            const native = getDatedPlaylistWindow(nativePlaylist);
+            // Different Twitch sessions can cut segments several hundred ms apart. Require
+            // overlap with the final native segment and cap the distance in both directions.
+            if (now - ready.at <= 3000 && native && ready.window.start <= native.end &&
+                ready.window.end > Math.max(native.lastStart, native.end - 2000) &&
+                ready.window.end <= native.end + 3000) {
+                return ready;
+            }
+        }
+        if (state.busy || now < state.nextProbeAt) return null;
+        const candidates = [...state.candidates.values()].filter(matches);
+        if (!candidates.length) return null;
+        const candidate = candidates[state.cursor++ % candidates.length];
+        state.nextProbeAt = now + 1500;
+        state.busy = true;
+        const epoch = state.epoch;
+        // Only re-read a previously opened media playlist. Never delay the native response.
+        fetchWithTimeout(realFetch, candidate.variant, 2000, 'Midroll playlist recheck', async response => {
+            if (response.status === 403 || response.status === 404 || response.status === 410) {
+                if (state.candidates.get(candidate.key) === candidate) state.candidates.delete(candidate.key);
+            }
+            if (response.status !== 200) return;
+            const text = await response.text();
+            if (streamInfo.MidrollRecovery !== state || !streamInfo.UseOriginalPlaylistDuringAd ||
+                state.epoch !== epoch || state.candidates.get(candidate.key) !== candidate) return;
+            if (hasAdTags(text) || text.includes('#EXT-X-ENDLIST') || text.includes('#EXT-X-GAP') || getPlaylistTailKind(text) !== 'live' ||
+                getHeldAdSegmentUrls(text).length) return;
+            const window = getDatedPlaylistWindow(text);
+            if (window && window.end > candidate.seenEdge) {
+                state.ready = { candidate, window, at: Date.now(), playlist: absolutizePlaylistUris(text, candidate.variant) };
+            }
+        }).catch(() => {}).finally(() => { state.busy = false; });
+        return null;
+    }
     function serveOriginalDuringAd(playlist, url, streamInfo, tailKind) {
         if (!streamInfo.UseOriginalPlaylistDuringAd) {
-            console.log('[AD DEBUG] No playable backup at the live edge. Playing the original Twitch stream for this ad break.');
+            console.log('[AD DEBUG] No playable backup at the live edge. Playing the original Twitch stream.');
             streamInfo.UseOriginalPlaylistDuringAd = true;
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.ConsecutiveAllStrippedPolls = 0;
@@ -1986,6 +2059,24 @@ SOFTWARE.
         const rawAdTags = hasAdTags(textStr) || SimulatedAdsDepth > 0;
         const originalPlaylist = textStr;
         const nativeTail = rawAdTags || streamInfo.IsShowingAd ? getPlaylistTailKind(textStr) : null;
+        let recovered = null;
+        if (streamInfo.UseOriginalPlaylistDuringAd && streamInfo.MidrollRecovery) {
+            if (nativeTail === 'ad') {
+                recovered = recheckMidrollBackup(streamInfo, url, textStr, realFetch);
+            } else {
+                // A pending check from before native live video resumed cannot trigger a handoff.
+                streamInfo.MidrollRecovery.epoch++;
+                streamInfo.MidrollRecovery.ready = null;
+            }
+            if (recovered) {
+                const candidate = recovered.candidate;
+                streamInfo.UseOriginalPlaylistDuringAd = false;
+                streamInfo.MidrollRecovery.epoch++;
+                streamInfo.MidrollRecovery.handoff = recovered;
+                streamInfo.BackupEncodingsM3U8Cache[candidate.type] = candidate.master;
+                console.log('[AD DEBUG] Midroll backup recovered during original ad playback (' + candidate.type + ')');
+            }
+        }
         if (streamInfo.UseOriginalPlaylistDuringAd &&
             (rawAdTags || nativeTail !== 'live' || getHeldAdSegmentUrls(textStr).length > 0)) {
             return serveOriginalDuringAd(textStr, url, streamInfo, nativeTail);
@@ -2060,6 +2151,8 @@ SOFTWARE.
             }
             if (!streamInfo.IsShowingAd) {
                 streamInfo.IsShowingAd = true;
+                streamInfo.MidrollRecovery = streamInfo.IsMidroll
+                    ? { candidates: new Map(), cursor: 0, nextProbeAt: 0, busy: false, ready: null, epoch: 0 } : null;
                 streamInfo.AdBreakStartedAt = Date.now();
                 const podLengthMatch = textStr.match(/X-TV-TWITCH-AD-POD-LENGTH="(\d+)"/);
                 const podLength = podLengthMatch ? parseInt(podLengthMatch[1], 10) : 1;
@@ -2312,9 +2405,11 @@ SOFTWARE.
                 return textStr;
             }
             const backupSearchStart = Date.now();
+            const recovery = streamInfo.MidrollRecovery;
+            const searchEpoch = recovery?.epoch;
             let backupColdTokenFetches = 0;// diag: cold-cache token round-trips this backup search (0 = warm — encodings cache hit)
-            let backupPlayerType = null;
-            let backupM3u8 = null;
+            let backupPlayerType = recovered?.candidate.type ?? null;
+            let backupM3u8 = recovered?.playlist ?? null;
             let fallbackM3u8 = null;
             let isDoingMinimalRequests = false;
             if (streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime) {
@@ -2591,6 +2686,12 @@ SOFTWARE.
                                     const hasMarkers = hasAdTags(m3u8Text);
                                     const playable = allowAdLadenCandidate || getPlaylistTailKind(m3u8Text) === 'live';
                                     const clean = !hasMarkers && playable && (!isExtraBackup || getHeldAdSegmentUrls(m3u8Text).length === 0);
+                                    if (recovery && recovery === streamInfo.MidrollRecovery && searchEpoch === recovery.epoch &&
+                                        (playerType === 'dashboard' || playerType === 'channel_home_live')) {
+                                        const key = url + '|' + playerType;
+                                        recovery.candidates.set(key, { key, type: playerType, url, variant: streamM3u8Url,
+                                            master: encodingsM3u8, codec: currentCodecFamily, seenEdge: getDatedPlaylistWindow(m3u8Text)?.end ?? 0 });
+                                    }
                                     if (!clean && playerType === 'site-android') {
                                         const reason = hasMarkers ? 'ad markers present'
                                             : !playable ? 'playlist does not end in live video' : 'playlist still holds ad segments';
@@ -2673,6 +2774,13 @@ SOFTWARE.
                 }
             }
             // Another poll may have already chosen the original playlist while this search ran.
+            if (recovery && (recovery !== streamInfo.MidrollRecovery || searchEpoch !== recovery.epoch)) {
+                const handoff = recovery.handoff;
+                if (recovery === streamInfo.MidrollRecovery && !streamInfo.UseOriginalPlaylistDuringAd &&
+                    handoff?.candidate.url === url && streamInfo.ActiveBackupPlayerType === handoff.candidate.type &&
+                    Date.now() - handoff.at <= 3000) return handoff.playlist;
+                return originalPlaylist;
+            }
             if (streamInfo.UseOriginalPlaylistDuringAd) {
                 return serveOriginalDuringAd(originalPlaylist, url, streamInfo, nativeTail);
             }
@@ -2937,6 +3045,7 @@ SOFTWARE.
                 }
                 streamInfo.IsShowingAd = false;
                 streamInfo.UseOriginalPlaylistDuringAd = false;
+                streamInfo.MidrollRecovery = null;
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
                 streamInfo.ActiveBackupPlayerType = null;

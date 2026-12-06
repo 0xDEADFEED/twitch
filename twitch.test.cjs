@@ -446,6 +446,109 @@ test('checks dashboard and channel home before stripping or falling back to the 
     }
 });
 
+test('rechecks only existing compatible playlists while the original midroll plays', async t => {
+    const types = ['dashboard', 'channel_home_live'];
+    const variant = type => 'https://video.example.invalid/' + type + '/index.m3u8';
+    const master = type => 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=' + type + '-signature&token=' + type + '-token';
+    const dated = (text, seconds) => text.replace('#EXTINF:', '#EXT-X-PROGRAM-DATE-TIME:2026-12-05T00:00:' + seconds + 'Z\n#EXTINF:');
+    const live = '#EXTM3U\n#EXTINF:2,live\nlive.ts\n#EXTINF:2,live\nnext.ts';
+    const ad = dated(nativeAd, '10');
+    async function setup(initialAd = dated(nativeAd, '06'), dashboardCodec) {
+        let now = 100000;
+        const media = new Map([[playlistUrl, initialAd], [backupUrl, nativeAd], [backupMasterUrl, backupMaster(backupUrl)]]);
+        for (const type of types) {
+            media.set(master(type), backupMaster(variant(type), type === 'dashboard' ? dashboardCodec : undefined));
+            media.set(variant(type), initialAd);
+        }
+        const browser = startPage('/test_channel', media, {
+            Date: class extends Date { static now() { return now; } }, setTimeout() {}, clearTimeout() {}
+        });
+        const { player } = await browser.startPlayer();
+        player.registerPlaylist(playlistUrl, backupUrl);
+        const poll = async () => (await player.fetch(playlistUrl)).text();
+        assert.equal(await poll(), initialAd);
+        const initialRequests = browser.network.length;
+        return { media, browser, poll, requests: () => browser.network.slice(initialRequests).map(r => r.url),
+            tick: () => { now += 2000; }, flush: () => new Promise(resolve => setImmediate(resolve)) };
+    }
+    for (const recovered of types) {
+        await t.test('recovers on ' + recovered + ' and reuses its session on the following poll', async () => {
+            const s = await setup();
+            s.media.set(playlistUrl, ad);
+            // Twitch's native and backup segment boundaries can be fractionally offset.
+            s.media.set(variant(recovered), dated(live, '11.543'));
+            for (const type of types) {
+                assert.equal(await s.poll(), ad);
+                await s.flush();
+                if (type === recovered) break;
+                s.tick();
+            }
+            const served = await s.poll();
+            assert.ok(served.includes(new URL('next.ts', variant(recovered)).href));
+            assert.equal(s.browser.workerMessages.at(-1).activeBackupPlayerType, recovered);
+            assert.equal(await s.poll(), served);
+            assert.ok(s.requests().every(url => url === playlistUrl || types.some(type => url === variant(type))));
+        });
+    }
+    await t.test('holds native playback during a slow recheck and discards it when the break ends', async () => {
+        const s = await setup();
+        let finish;
+        s.media.set(playlistUrl, ad);
+        s.media.set(variant('dashboard'), () => new Promise(resolve => { finish = resolve; }));
+        assert.equal(await s.poll(), ad);
+        s.tick();
+        assert.equal(await s.poll(), ad);
+        assert.deepEqual(s.requests().filter(url => url !== playlistUrl), [variant('dashboard')]);
+        s.media.set(playlistUrl, cleanNative);
+        for (let i = 0; i < 3; i++) assert.equal(await s.poll(), cleanNative);
+        finish(new Response(dated(live, '12')));
+        await s.flush();
+        assert.equal(await s.poll(), cleanNative);
+        assert.ok(!s.browser.workerMessages.at(-1).activeBackupPlayerType);
+    });
+    await t.test('rejects ads, old, undated, future, ended, and discontinuous windows', async () => {
+        const s = await setup();
+        s.media.set(playlistUrl, ad);
+        const invalid = [dated(earlyAdPlaylist, '12'), dated(live, '08'), live, dated(live, '30'),
+            dated(live, '12') + '\n#EXT-X-ENDLIST', dated(live, '12').replace('live.ts\n', 'live.ts\n#EXT-X-DISCONTINUITY\n')];
+        for (const item of invalid) {
+            for (const type of types) s.media.set(variant(type), item);
+            assert.equal(await s.poll(), ad);
+            await s.flush();
+            s.tick();
+        }
+        assert.equal(await s.poll(), ad);
+    });
+    await t.test('does not reprobe mismatched codecs or prerolls', async () => {
+        const mismatch = await setup(dated(nativeAd, '06'), 'hvc1.1.6.L93.B0');
+        await mismatch.poll();
+        await mismatch.flush();
+        assert.deepEqual(mismatch.requests().filter(url => url !== playlistUrl), [variant('channel_home_live')]);
+        const preroll = await setup(ad.replace('MIDROLL', 'PREROLL'));
+        await preroll.poll();
+        assert.deepEqual(preroll.requests(), [playlistUrl]);
+    });
+    await t.test('drops expired sessions and never hands off an old clean result', async () => {
+        const s = await setup();
+        s.media.set(playlistUrl, ad);
+        s.media.set(variant('dashboard'), () => new Response(null, { status: 403 }));
+        s.media.set(variant('channel_home_live'), dated(live, '12'));
+        assert.equal(await s.poll(), ad);
+        await s.flush();
+        s.tick();
+        assert.equal(await s.poll(), ad);
+        await s.flush();
+        s.tick();
+        s.tick();
+        s.media.set(variant('channel_home_live'), nativeAd);
+        assert.equal(await s.poll(), ad);
+        await s.flush();
+        assert.equal(await s.poll(), ad);
+        assert.deepEqual(s.requests().filter(url => url !== playlistUrl),
+            [variant('dashboard'), variant('channel_home_live'), variant('channel_home_live')]);
+    });
+});
+
 test('tries the Android app feed only for a signed-in midroll and keeps the codec check', async t => {
     const androidMaster = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=android-site-signature&token=android-site-token';
     const androidVariant = 'https://video.example.invalid/android-app/index.m3u8';

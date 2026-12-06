@@ -11,7 +11,9 @@ A Twitch userscript based on [TwitchAdSolutions VAFT 68.5.82](https://github.com
 
 The script runs at document start on HTTPS Twitch pages. It keeps captured Twitch headers in the page script's private state, outside the worker. The worker can request only the fixed playback operation at Twitch's GraphQL endpoint. That request omits browser cookies and rejects redirects. The upstream option to report fake ad completions has been removed.
 
-When it detects an ad break, the script tries Twitch's Android mobile feed, mini-player, creator dashboard and channel-home feed in that order before it falls back to other streams or stripping. During a midroll, it can also try Twitch's Android app feed when you're signed in. Each of these feeds has a three-second limit and requires an ad-free playlist using the same video codec family. The mini-player stream may be lower resolution. If no backup can provide live video when the original stream reaches the ad, the script plays the original Twitch stream for that break. The next break tries the backups again.
+When it detects an ad break, the script tries Twitch's Android mobile feed, mini-player, creator dashboard and channel-home feed in that order before it falls back to other streams or stripping. During a midroll, it can also try Twitch's Android app feed when you're signed in. Each of these feeds has a three-second limit and requires an ad-free playlist using the same video codec family. The mini-player stream may be lower resolution.
+
+If every backup has ads at the live edge, the original Twitch stream keeps playing. During a midroll, the script rechecks the dashboard and channel-home playlists it already opened, one at a time in the background. It can switch back when a feed has fresh, ad-free video that overlaps the current stream time. If neither qualifies, Twitch keeps playing normally.
 
 ## Test
 
