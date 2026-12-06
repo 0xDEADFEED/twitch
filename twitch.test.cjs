@@ -11,8 +11,8 @@ const twitchBlob = 'blob:https://www.twitch.tv/player';
 const twitchWorker = `
     self.requestToken = () => getAccessToken("test_channel", "site-PS4");
     self.scanPlaylist = (playlist) => stripAdSegments(playlist, false, createStreamInfo("test_channel", "", ""));
-    self.registerPlaylist = (url, backupUrl) => {
-        const info = createStreamInfo("test_channel", "", "");
+    self.registerPlaylist = (url, backupUrl, usherParams = "") => {
+        const info = createStreamInfo("test_channel", "", usherParams);
         info.Urls[url] = { Resolution: '640x360', FrameRate: 30, Codecs: 'avc1.4d401e' };
         info.BackupEncodingsM3U8Cache.site = [
             '#EXTM3U',
@@ -242,7 +242,7 @@ test('recovers a stalled ad handoff once and preserves healthy or deliberately p
     }
 });
 
-test('keeps session headers in the page closure and uses them for Twitch playback only', async () => {
+test('keeps the main request signed in and requests other playback tokens with the public client ID', async () => {
     const browser = startPage();
     const { page, network, pageMessages, workerMessages } = browser;
 
@@ -256,6 +256,7 @@ test('keeps session headers in the page closure and uses them for Twitch playbac
             'Client-Version': 'test-version'
         }
     }));
+    assert.equal(network.at(-1).url.headers.get('Authorization'), authorization);
     await page.fetch('https://example.invalid/gql?source=gql.twitch.tv', {
         headers: { Authorization: 'OAuth ignored' }
     });
@@ -277,11 +278,7 @@ test('keeps session headers in the page closure and uses them for Twitch playbac
     assert.equal(request.options.method, 'POST');
     assert.equal(request.options.redirect, 'error');
     assert.equal(request.options.credentials, 'omit');
-    assert.equal(request.options.headers.Authorization, authorization);
-    assert.equal(request.options.headers['X-Device-Id'], 'test-device');
-    assert.equal(request.options.headers['Client-Integrity'], 'test-integrity');
-    assert.equal(request.options.headers['Client-Session-Id'], 'test-session');
-    assert.equal(request.options.headers['Client-Version'], 'test-version');
+    assert.deepEqual(Object.keys(request.options.headers), ['Client-ID']);
 
     const body = JSON.parse(request.options.body);
     assert.equal(body.operationName, 'PlaybackAccessToken');
@@ -314,8 +311,19 @@ test('accepts only same-origin blob workers and validates playback requests', as
 
     await player.requestToken();
     assert.equal(network.at(-1).url, endpoint);
-    assert.equal(network.at(-1).options.headers.Authorization, undefined);
-    assert.match(network.at(-1).options.headers['X-Device-Id'], /^[a-f0-9]{32}$/);
+    assert.deepEqual(Object.keys(network.at(-1).options.headers), ['Client-ID']);
+});
+
+test('opens anonymous backup playlists with their own playback session IDs', async () => {
+    const browser = startPage('/test_channel', new Map([[playlistUrl, nativeAd], [backupUrl, nativeAd]]));
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl, '?play_session_id=main-session');
+    assert.equal(await (await player.fetch(playlistUrl)).text(), nativeAd);
+    const backupSessions = browser.network.filter(({ url }) => url.startsWith('https://usher.ttvnw.net/'))
+        .map(({ url }) => new URL(url).searchParams.get('play_session_id'));
+    assert.ok(backupSessions.length >= 2);
+    assert.equal(new Set(backupSessions).size, backupSessions.length);
+    for (const session of backupSessions) assert.match(session, /^[a-f0-9]{32}$/);
 });
 
 test('keeps live media and replaces a marked ad segment in the player worker', async () => {
@@ -570,7 +578,11 @@ test('tries the Android app feed only for a signed-in midroll and keeps the code
                 [androidMaster, backupMaster(androidVariant, codec)], [androidVariant, androidHasAds ? ad : androidLive]
             ]));
             if (signedIn) {
-                await browser.page.fetch(endpoint, { headers: { Authorization: signedInHeader } });
+                await browser.page.fetch(endpoint, {
+                    headers: { Authorization: signedInHeader, 'Device-ID': 'test-device',
+                        'Client-Integrity': 'test-integrity', 'Client-Session-Id': 'test-session',
+                        'Client-Version': 'test-version' }
+                });
             }
             const { player } = await browser.startPlayer();
             player.registerPlaylist(playlistUrl, backupUrl);
@@ -583,9 +595,20 @@ test('tries the Android app feed only for a signed-in midroll and keeps the code
             assert.equal(browser.network.some(({ url }) => url === androidVariant), canFetchVariant);
             if (request) {
                 assert.equal(request.options.headers.Authorization, signedInHeader);
+                assert.equal(request.options.headers['X-Device-Id'], 'test-device');
+                assert.equal(request.options.headers['Client-Integrity'], 'test-integrity');
+                assert.equal(request.options.headers['Client-Session-Id'], 'test-session');
+                assert.equal(request.options.headers['Client-Version'], 'test-version');
                 assert.equal(request.options.credentials, 'omit');
                 assert.equal(request.options.redirect, 'error');
                 assert.ok(browser.network.indexOf(request) > browser.network.findIndex(isMiniPlayerTokenRequest));
+            }
+            const ordinaryTokenRequests = browser.network.filter(entry =>
+                entry.url === endpoint && entry.options?.body && !isAndroidSiteTokenRequest(entry));
+            assert.ok(ordinaryTokenRequests.length > 0);
+            for (const ordinary of ordinaryTokenRequests) {
+                assert.deepEqual(Object.keys(ordinary.options.headers), ['Client-ID']);
+                assert.equal(ordinary.options.credentials, 'omit');
             }
             assert.ok(!JSON.stringify(browser.pageMessages).includes(signedInHeader));
         });

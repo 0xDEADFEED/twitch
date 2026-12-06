@@ -9,7 +9,7 @@ A Twitch userscript based on [TwitchAdSolutions VAFT 68.5.82](https://github.com
 3. In Tampermonkey settings, enable **Automatic installation** to install future updates without a prompt.
 4. Reload Twitch.
 
-The script runs at document start on HTTPS Twitch pages. It keeps captured Twitch headers in the page script's private state, outside the worker. The worker can request only the fixed playback operation at Twitch's GraphQL endpoint. That request omits browser cookies and rejects redirects. The upstream option to report fake ad completions has been removed.
+The script runs at document start on HTTPS Twitch pages. The main player keeps its Twitch login. Backup token requests use Twitch's public client ID, with the signed-in Android app feed as the sole exception. The script keeps captured Twitch headers in the page script's private state, outside the worker. Backup requests use a fixed playback operation at Twitch's GraphQL endpoint, omit browser cookies, and reject redirects. The upstream option to report fake ad completions has been removed.
 
 When it detects an ad break, the script tries Twitch's Android mobile feed, mini-player, creator dashboard and channel-home feed in that order before it falls back to other streams or stripping. During a midroll, it can also try Twitch's Android app feed when you're signed in. Each of these feeds has a three-second limit and requires an ad-free playlist using the same video codec family. The mini-player stream may be lower resolution.
 

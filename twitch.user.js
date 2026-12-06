@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.10
+// @version      1.0.11
 // @description  Block Twitch video ads using backup streams
 // @updateURL    https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.meta.js
 // @downloadURL  https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js
@@ -2625,6 +2625,9 @@ SOFTWARE.
                                 const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
                                 urlInfo.searchParams.set('sig', spat.signature);
                                 urlInfo.searchParams.set('token', spat.value);
+                                if (realPlayerType !== 'site-android' && urlInfo.searchParams.has('play_session_id')) {
+                                    urlInfo.searchParams.set('play_session_id', crypto.randomUUID().replace(/-/g, ''));
+                                }
                                 // For a candidate carrying a platform suffix only: twizen set the
                                 // usher player_type as well as the token's, and that pairing is
                                 // what their captures measured. Every other candidate keeps
@@ -4592,14 +4595,19 @@ SOFTWARE.
         }
 
         const isAndroidSite = playerType === 'site' && platform === 'android';
-        if (isAndroidSite && !/^OAuth\s+[a-z0-9]{20,}$/i.test(playbackHeaders.Authorization?.trim() ?? '')) {
-            return { id, error: 'Android app backup requires a signed-in Twitch session' };
+        // Most backups use an independent signed-out session, even when Twitch's main player is signed in.
+        let headers = { 'Client-ID': playbackClientId };
+        if (isAndroidSite) {
+            if (!/^OAuth\s+[a-z0-9]{20,}$/i.test(playbackHeaders.Authorization?.trim() ?? '')) {
+                return { id, error: 'Android app backup requires a signed-in Twitch session' };
+            }
+            playbackHeaders['X-Device-Id'] ??= Array.from(
+                crypto.getRandomValues(new Uint8Array(16)),
+                byte => byte.toString(16).padStart(2, '0')
+            ).join('');
+            headers = { ...headers, ...playbackHeaders };
         }
 
-        playbackHeaders['X-Device-Id'] ??= Array.from(
-            crypto.getRandomValues(new Uint8Array(16)),
-            byte => byte.toString(16).padStart(2, '0')
-        ).join('');
         const body = {
             operationName: 'PlaybackAccessToken',
             variables: { isLive: true, login: channelName, isVod: false, vodID: '', playerType, platform },
@@ -4621,7 +4629,7 @@ SOFTWARE.
                 method: 'POST',
                 credentials: 'omit',
                 redirect: 'error',
-                headers: { 'Client-ID': playbackClientId, ...playbackHeaders },
+                headers,
                 body: JSON.stringify(body),
                 signal: controller.signal
             });
