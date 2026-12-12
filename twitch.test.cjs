@@ -33,7 +33,7 @@ test('keeps Tampermonkey update metadata in sync with the install file', () => {
     assert.equal(metadata.trimEnd(), header[0]);
 });
 
-function startPage(path = '/test_channel', media = new Map(), timers = { setTimeout() {}, clearTimeout() {} }) {
+function startPage(path = '/test_channel', media = new Map(), timers = { setTimeout() {}, clearTimeout() {} }, settings = {}) {
     const location = new URL('https://www.twitch.tv' + path);
     const network = [];
     const blobReads = [];
@@ -100,6 +100,8 @@ function startPage(path = '/test_channel', media = new Map(), timers = { setTime
             const reply = media.get(url);
             return typeof reply === 'function' ? reply(options) : new Response(reply);
         }
+        const reply = settings.respond?.(url, options);
+        if (reply) return reply;
         if (isMobileFeedTokenRequest({ url, options })) {
             return new Response(JSON.stringify({
                 data: { streamPlaybackAccessToken: { value: 'mobile-feed-token', signature: 'mobile-feed-signature' } }
@@ -149,7 +151,7 @@ function startPage(path = '/test_channel', media = new Map(), timers = { setTime
             querySelectorAll() { return []; }
         },
         navigator: { onLine: true },
-        localStorage: { getItem() { return null; } },
+        localStorage: { getItem(key) { return settings.localStorage?.[key] ?? null; } },
         frameElement: null,
         addEventListener() {}
     });
@@ -380,6 +382,120 @@ function backupMaster(variantUrl, codec = 'avc1.4d401e', resolution = '640x360')
         variantUrl
     ].join('\n');
 }
+
+test('uses signed-in CloudFront on any eligible live channel and falls back to native playback', async t => {
+    const variants = {
+        native: 'https://first.playlist.ttvnw.net/native.m3u8',
+        cloud: 'https://second.playlist.ttvnw.net/cloud.m3u8',
+        extra: 'https://second.playlist.ttvnw.net/extra.m3u8'
+    };
+    const cloudMedia = '#EXTM3U\n#EXTINF:2,live\nhttps://edge.j.cloudfront.hls.ttvnw.net/live.mp4';
+    const login = 'OAuth abcdef1234567890abcdef123456';
+    const addCdn = (master, cdn) => master.replace('#EXTM3U', '#EXTM3U\n#EXT-X-SESSION-DATA:DATA-ID="CLUSTER",VALUE="' + cdn + '"');
+    const scenarios = [
+        { name: 'selects the desktop route with compatible video only', channel: 'first_channel', attempts: ['web'], selected: true, concurrent: true },
+        { name: 'uses Android when desktop is still on Akamai', channel: 'another_channel', webCdn: 'akamai', attempts: ['web', 'android'], selected: true },
+        { name: 'keeps Akamai when the alternate token is anonymous', alternateAccount: 0, attempts: ['web', 'android'], masterRequests: 0 },
+        { name: 'keeps Akamai when the alternate token belongs to a different account', alternateAccount: 84, attempts: ['web', 'android'], masterRequests: 0 },
+        { name: 'keeps Akamai when video codecs differ', codec: 'hvc1.1.6.L93', attempts: ['web', 'android'], mediaRequests: 0 },
+        { name: 'keeps Akamai when the segment is on Akamai', cloudMedia: cloudMedia.replace('cloudfront', 'akamai'), attempts: ['web', 'android'] },
+        { name: 'keeps Akamai when the media playlist has an ad', cloudMedia: earlyAdPlaylist, attempts: ['web', 'android'] },
+        { name: 'keeps Akamai when the alternate media request stalls', stalls: true, attempts: ['web', 'android'] },
+        { name: 'leaves existing CloudFront playback alone', nativeCdn: 'cloudfront', attempts: [] },
+        { name: 'leaves signed-out viewing alone', nativeAccount: 0, attempts: [] },
+        { name: 'honors the CloudFront setting', disabled: true, attempts: [] },
+        { name: 'declines authenticated probes for a different channel', path: '/unrelated_channel', attempts: [] }
+    ];
+    for (const scenario of scenarios) {
+        await t.test(scenario.name, async () => {
+            const channel = scenario.channel ?? 'test_channel';
+            const master = new URL('https://usher.ttvnw.net/api/v2/channel/hls/' + channel + '.m3u8');
+            master.searchParams.set('sig', 'native-signature');
+            master.searchParams.set('token', JSON.stringify({ user_id: scenario.nativeAccount ?? 73 }));
+            master.searchParams.set('play_session_id', 'native-session');
+            const native = addCdn(backupMaster(variants.native), scenario.nativeCdn ?? 'akamai');
+            const cloud = addCdn(backupMaster(variants.cloud, scenario.codec), 'cloudfront') + '\n' +
+                backupMaster(variants.extra, 'hvc1.1.6.L93', '2560x1440').split('\n').slice(1).join('\n');
+            const pendingTimers = new Map();
+            const timers = scenario.stalls ? {
+                setTimeout(callback, delay) {
+                    const id = Symbol();
+                    pendingTimers.set(id, { callback, delay });
+                    return id;
+                },
+                clearTimeout(id) { pendingTimers.delete(id); }
+            } : undefined;
+            const browser = startPage(scenario.path ?? '/' + channel, new Map([[master.href, native]]), timers, {
+                localStorage: scenario.disabled ? { twitchAdSolutions_preferSignedInCloudFront: 'false' } : {},
+                respond(url, options) {
+                    if (url === endpoint && options?.body) {
+                        const { login, platform, playerType } = JSON.parse(options.body).variables;
+                        assert.equal(login, channel);
+                        assert.equal(playerType, 'site');
+                        return new Response(JSON.stringify({
+                            data: { streamPlaybackAccessToken: {
+                                value: JSON.stringify({ user_id: scenario.alternateAccount ?? 73 }),
+                                signature: platform
+                            } }
+                        }));
+                    }
+                    if (typeof url === 'string' && url.startsWith(master.origin + master.pathname + '?')) {
+                        const candidate = new URL(url);
+                        const route = candidate.searchParams.get('sig');
+                        assert.match(candidate.searchParams.get('play_session_id'), /^[a-f0-9]{32}$/);
+                        assert.equal(options.credentials, 'omit');
+                        assert.equal(options.redirect, 'error');
+                        return new Response(route === 'web' && scenario.webCdn === 'akamai' ? native : cloud);
+                    }
+                    if (url === variants.cloud) {
+                        if (scenario.stalls) {
+                            return new Promise((resolve, reject) => {
+                                options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+                                const timer = [...pendingTimers.values()].at(-1);
+                                assert.ok(timer.delay > 0 && timer.delay <= 1700);
+                                queueMicrotask(timer.callback);
+                            });
+                        }
+                        return new Response(scenario.cloudMedia ?? cloudMedia);
+                    }
+                }
+            });
+            await browser.page.fetch(endpoint, { headers: { Authorization: login, 'Device-ID': 'native-device' } });
+            const { player, source } = await browser.startPlayer();
+            const reads = scenario.concurrent ? 2 : 1;
+            const responses = await Promise.all(Array.from({ length: reads }, async () => {
+                return (await player.fetch(master.href)).text();
+            }));
+            for (const response of responses) {
+                if (scenario.selected) {
+                    assert.equal(response, cloud.split('\n').slice(0, -2).join('\n'));
+                    assert.equal(await (await player.fetch(variants.cloud)).text(), cloudMedia);
+                } else {
+                    assert.equal(response, native);
+                }
+            }
+            const probes = browser.network.filter(({ url, options }) => url === endpoint && options?.body);
+            assert.deepEqual(probes.map(({ options }) => JSON.parse(options.body).variables.platform), scenario.attempts);
+            for (const { options } of probes) {
+                assert.equal(options.headers.Authorization, login);
+                assert.equal(options.redirect, 'error');
+                assert.equal(options.credentials, 'omit');
+                if (JSON.parse(options.body).variables.platform === 'web') {
+                    assert.match(options.headers['X-Device-Id'], /^[a-f0-9]{32}$/);
+                } else {
+                    assert.equal(options.headers['X-Device-Id'], 'native-device');
+                }
+            }
+            const candidateMasters = browser.network.filter(({ url }) => url.startsWith(master.origin + master.pathname) && url !== master.href);
+            assert.equal(candidateMasters.length, scenario.masterRequests ?? scenario.attempts.length);
+            if (scenario.mediaRequests !== undefined) {
+                assert.equal(browser.network.filter(({ url }) => url === variants.cloud).length, scenario.mediaRequests);
+            }
+            assert.ok(!source.includes(login));
+            assert.ok(!JSON.stringify(browser.pageMessages).includes(login));
+        });
+    }
+});
 
 function isMiniPlayerTokenRequest({ url, options }) {
     return url === endpoint && !!options?.body &&

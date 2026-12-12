@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.11
+// @version      1.0.12
 // @description  Block Twitch video ads using backup streams
 // @updateURL    https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.meta.js
 // @downloadURL  https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js
@@ -81,6 +81,7 @@ SOFTWARE.
     window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;
     const nativeFetch = window.fetch.bind(window);
     const playbackHeaders = Object.create(null);
+    let cloudFrontDeviceId;
     const playbackEndpoint = 'https://gql.twitch.tv/gql';
     const playbackClientId = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
 
@@ -140,6 +141,7 @@ SOFTWARE.
         ];
         scope.FallbackPlayerType = 'site';// was 'embed' — site is more reliable when all Source types end up ad-laden
         scope.ForceAccessTokenPlayerType = 'popout';
+        scope.PreferSignedInCloudFront = true;
         scope.PreferLowQualityBackup = true;// Hybrid safety net for SSAI-heavy breaks: sticky escape hatch (fires after ~8s stuck in all-stripped state) + autoplay (360p) as last-resort backup when all Source types are ad-laden. Default on; set twitchAdSolutions_preferLowQualityBackup=false to disable.
         scope.FastAutoplayFirstTry = true;// When the prior break committed autoplay-via-escape-hatch, prepend autoplay (360p) to position 0 of playerTypesToTry on the next break — autoplay wins on first probe (~340ms) instead of cycling through 4 Source types (~1.5-2s). Auto-resets when a Source-tier type wins (channel recovered), so quality returns to full automatically if Twitch ever brings back non-ad-laden Source backups. Default on as of v67.1.0 — field data (project_all_channels_csai_only_marked) confirms every observed channel exhausts Source-tier on every break. Opt-out via localStorage twitchAdSolutions_fastAutoplayFirstTry=false.
         scope.BackupSwapFirst = true;// On ad detect, immediately swap to a backup player-type m3u8 (TTV-AB-style). Avoids MediaSource mixing from strip activity — fewer loading circles in field. Cost: extra fetches on every ad break. Default on; set twitchAdSolutions_backupSwapFirst=false to disable.
@@ -520,6 +522,12 @@ SOFTWARE.
                     ${fetchWithTimeout.toString()}
                     ${removeClientSideAdSlotMarkers.toString()}
                     ${processM3U8.toString()}
+                    ${getPlaybackCdn.toString()}
+                    ${getPlaybackAccount.toString()}
+                    ${getCloudFrontRenditions.toString()}
+                    ${filterCloudFrontMaster.toString()}
+                    ${fetchSignedInCloudFrontMaster.toString()}
+                    ${preferSignedInCloudFront.toString()}
                     ${hookWorkerFetch.toString()}
                     ${declareOptions.toString()}
                     ${parseBackupCandidate.toString()}
@@ -562,6 +570,7 @@ SOFTWARE.
                     EarlyReleaseSkipReload = ${EarlyReleaseSkipReload};
                     CapturePlaylists = ${CapturePlaylists};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
+                    PreferSignedInCloudFront = ${PreferSignedInCloudFront};
                     self.addEventListener('message', function(e) {
                         if (e.data?.key == 'ArmCapture') {
                             armCaptureForCsai();
@@ -825,10 +834,110 @@ SOFTWARE.
         return request.status === 200 ? request.responseText : null;
     }
     // Hook fetch() in the worker scope to intercept m3u8 playlist requests and ad segments
+    function getPlaybackCdn(master) {
+        const cluster = /^#EXT-X-SESSION-DATA:DATA-ID="CLUSTER",VALUE="([^"]+)"/im.exec(master)?.[1] ?? '';
+        if (/akamai/i.test(cluster)) return 'akamai';
+        if (/cloudfront/i.test(cluster)) return 'cloudfront';
+        return null;
+    }
+    function getPlaybackAccount(token) {
+        try {
+            const account = String(JSON.parse(token)?.user_id ?? '');
+            return /^[1-9]\d*$/.test(account) ? account : null;
+        } catch {
+            return null;
+        }
+    }
+    function getCloudFrontRenditions(master) {
+        const lines = master.split(/\r?\n/);
+        const renditions = [];
+        for (let i = 0; i + 1 < lines.length; i++) {
+            if (!lines[i].startsWith('#EXT-X-STREAM-INF:')) continue;
+            const { RESOLUTION, 'FRAME-RATE': fps, CODECS } = parseAttributes(lines[i]);
+            const codec = videoCodecFamily(CODECS);
+            if (!/^\d+x\d+$/.test(RESOLUTION ?? '') || codec === 'unknown') continue;
+            const url = lines[i + 1].trim();
+            if (!/^https:\/\/[a-z0-9.-]+\.playlist\.ttvnw\.net\/[^?#]+\.m3u8$/i.test(url)) continue;
+            renditions.push({ key: [RESOLUTION, Number(fps) || 0, codec].join('/'), url, line: i });
+        }
+        return renditions;
+    }
+    function filterCloudFrontMaster(master, compatible) {
+        const allowed = new Set(compatible.map(rendition => rendition.line));
+        const lines = master.split(/\r?\n/);
+        const kept = [];
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            if (line.startsWith('#EXT-X-STREAM-INF:') && parseAttributes(line).RESOLUTION && !allowed.has(i)) {
+                if (lines[i + 1]?.trim() && !lines[i + 1].trimStart().startsWith('#')) i++;
+                continue;
+            }
+            kept.push(line);
+        }
+        return kept.join('\n');
+    }
+    async function fetchSignedInCloudFrontMaster(nativeUrl, channel, account, expected, realFetch, type, deadline) {
+        const readPlaylist = async response => response.ok ? response.text() : null;
+        const fetchPlaylist = (url, label) => fetchWithTimeout(
+            (input, init) => realFetch(input, { ...init, credentials: 'omit', redirect: 'error' }),
+            url, deadline - Date.now(), label, readPlaylist
+        );
+        try {
+            const tokenResponse = await getAccessToken(channel, type, Math.min(950, deadline - Date.now()), true);
+            if (!tokenResponse.ok) return null;
+            const json = await tokenResponse.json();
+            const token = json?.data?.streamPlaybackAccessToken ?? json?.streamPlaybackAccessToken;
+            if (!token?.signature || getPlaybackAccount(token.value) !== account) return null;
+
+            const url = new URL(nativeUrl);
+            url.searchParams.set('token', token.value);
+            url.searchParams.set('sig', token.signature);
+            url.searchParams.delete('player_type');
+            url.searchParams.set('play_session_id', crypto.randomUUID().replace(/-/g, ''));
+            const master = await fetchPlaylist(url.href, 'CloudFront master playlist');
+            if (!master || getPlaybackCdn(master) !== 'cloudfront') return null;
+
+            const compatible = getCloudFrontRenditions(master).filter(rendition => expected.has(rendition.key));
+            if (!compatible.length) return null;
+            const probe = compatible.find(rendition => rendition.key.startsWith('1280x720/')) ?? compatible[0];
+            const media = await fetchPlaylist(probe.url, 'CloudFront video playlist');
+            if (!media || media.includes('#EXT-X-ENDLIST') || hasAdTags(media) ||
+                getHeldAdSegmentUrls(media).length || getPlaylistTailKind(media) !== 'live') return null;
+
+            const lastSegment = media.trimEnd().split(/\r?\n/).findLast(line => line.trim() && !line.startsWith('#'));
+            if (!lastSegment) return null;
+            const segment = new URL(lastSegment, probe.url);
+            if (segment.protocol !== 'https:' || !segment.host.endsWith('.cloudfront.hls.ttvnw.net')) return null;
+            return filterCloudFrontMaster(master, compatible);
+        } catch {
+            return null;
+        }
+    }
+    async function preferSignedInCloudFront(master, nativeUrl, channel, realFetch) {
+        const account = getPlaybackAccount(nativeUrl.searchParams.get('token'));
+        if (!account || getPlaybackCdn(master) !== 'akamai') return master;
+        const expected = new Set(getCloudFrontRenditions(master).map(rendition => rendition.key));
+        if (!expected.size) return master;
+
+        // Bound the startup delay to two short attempts. Fall back to the original signed-in master.
+        const deadline = Date.now() + 3400;
+        for (const type of ['site', 'site-android']) {
+            const alternate = await fetchSignedInCloudFrontMaster(
+                nativeUrl, channel, account, expected, realFetch, type, Math.min(deadline, Date.now() + 1700)
+            );
+            if (alternate) {
+                console.log('[AD DEBUG] Selected signed-in CloudFront playback for ' + channel + ' (' + type + ')');
+                return alternate;
+            }
+        }
+        console.log('[AD DEBUG] Kept original signed-in playback for ' + channel + ' after CloudFront checks');
+        return master;
+    }
     function hookWorkerFetch() {
         console.log('[AD DEBUG] hookWorkerFetch (vaft)');
         const BLANK_MP4 = new Blob([Uint8Array.from(atob('AAAAKGZ0eXBtcDQyAAAAAWlzb21tcDQyZGFzaGF2YzFpc282aGxzZgAABEltb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAYagAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAABqHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAURtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAADvbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAACzc3RibAAAAGdzdHNkAAAAAAAAAAEAAABXbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAAAAAAAAAWAgIACEZAGgICAAQIAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAeV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAoAAAAFoAAAAAAGBbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAA9CQAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABLG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAOxzdGJsAAAAoHN0c2QAAAAAAAAAAQAAAJBhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAoABaABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAOmF2Y0MBTUAe/+EAI2dNQB6WUoFAX/LgLUBAQFAAAD6AAA6mDgAAHoQAA9CW7y4KAQAEaOuPIAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAC4AAAAAAoAAAAAAACB0cmV4AAAAAAAAAAIAAAABAACCNQAAAAACQAAA'), c => c.charCodeAt(0))], {type: 'video/mp4'});
         const realFetch = fetch;
+        const initialCloudFrontChecks = new Map();
         // processAfter is async and was called without its promise: a throw in processM3U8 (or
         // anything after it) left the playlist Promise below unsettled, so the player's request
         // hung -- v68.5.34's ReferenceError became a loading screen and then error #2000 that way.
@@ -901,7 +1010,20 @@ SOFTWARE.
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
                             if (response.status == 200) {
-                                const encodingsM3u8 = await response.text();
+                                let encodingsM3u8 = await response.text();
+                                const liveChannel = /^\/api\/(?:v2\/)?channel\/hls\/([a-z0-9_]{1,25})\.m3u8$/i
+                                    .exec(parsedUrl.pathname)?.[1];
+                                if (PreferSignedInCloudFront && liveChannel && parsedUrl.origin === 'https://usher.ttvnw.net' &&
+                                    !StreamInfos[channelName]?.EncodingsM3U8) {
+                                    let check = initialCloudFrontChecks.get(url);
+                                    if (!check) {
+                                        check = preferSignedInCloudFront(encodingsM3u8, parsedUrl, liveChannel, realFetch)
+                                            .finally(() => initialCloudFrontChecks.delete(url));
+                                        initialCloudFrontChecks.set(url, check);
+                                    }
+                                    encodingsM3u8 = await check;
+                                    if (options?.signal?.aborted) throw options.signal.reason;
+                                }
                                 const serverTime = getServerTimeFromM3u8(encodingsM3u8);
                                 let streamInfo = StreamInfos[channelName];
                                 if (streamInfo != null && streamInfo.EncodingsM3U8 != null) {
@@ -3239,7 +3361,7 @@ SOFTWARE.
         }
         return { playerType: playerType, platform: platform, hasPlatformSuffix: playerType !== raw };
     }
-    function getAccessToken(channelName, candidate, timeoutMs = 15000) {
+    function getAccessToken(channelName, candidate, timeoutMs = 15000, cloudFrontSession = false) {
         const { playerType, platform } = parseBackupCandidate(candidate);
         return new Promise((resolve, reject) => {
             const id = (++nextPlaybackRequestId).toString(36);
@@ -3251,7 +3373,7 @@ SOFTWARE.
             pendingPlaybackRequests.set(id, { resolve, reject, timeoutId });
             postMessage({
                 key: 'PlaybackTokenRequest',
-                value: { id, channelName, playerType, platform }
+                value: { id, channelName, playerType, platform, ...(cloudFrontSession ? { cloudFrontSession: true } : {}) }
             });
         });
     }
@@ -4586,7 +4708,7 @@ SOFTWARE.
         });
     }
     async function requestPlaybackToken(request) {
-        const { id, channelName, playerType, platform } = request ?? {};
+        const { id, channelName, playerType, platform, cloudFrontSession } = request ?? {};
         if (typeof id !== 'string' || !/^[a-z0-9]{1,32}$/.test(id) ||
             typeof channelName !== 'string' || !/^[a-z0-9_]{1,25}$/i.test(channelName) ||
             typeof playerType !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/i.test(playerType) ||
@@ -4595,17 +4717,29 @@ SOFTWARE.
         }
 
         const isAndroidSite = playerType === 'site' && platform === 'android';
+        const isCloudFrontSession = cloudFrontSession === true;
+        if (isCloudFrontSession && (!PreferSignedInCloudFront || playerType !== 'site' || !['web', 'android'].includes(platform) ||
+            location.origin !== 'https://www.twitch.tv' ||
+            location.pathname.replace(/\/$/, '').toLowerCase() !== '/' + channelName.toLowerCase())) {
+            return { id, error: 'Invalid CloudFront playback request' };
+        }
         // Most backups use an independent signed-out session, even when Twitch's main player is signed in.
         let headers = { 'Client-ID': playbackClientId };
-        if (isAndroidSite) {
+        if (isAndroidSite || isCloudFrontSession) {
             if (!/^OAuth\s+[a-z0-9]{20,}$/i.test(playbackHeaders.Authorization?.trim() ?? '')) {
-                return { id, error: 'Android app backup requires a signed-in Twitch session' };
+                return { id, error: 'Playback request requires a signed-in Twitch session' };
             }
-            playbackHeaders['X-Device-Id'] ??= Array.from(
-                crypto.getRandomValues(new Uint8Array(16)),
-                byte => byte.toString(16).padStart(2, '0')
-            ).join('');
-            headers = { ...headers, ...playbackHeaders };
+            if (isCloudFrontSession && platform === 'web') {
+                // Give the alternate session its own device ID while preserving Twitch's native request headers.
+                cloudFrontDeviceId ??= crypto.randomUUID().replace(/-/g, '');
+                headers = { ...headers, ...playbackHeaders, 'X-Device-Id': cloudFrontDeviceId };
+            } else {
+                playbackHeaders['X-Device-Id'] ??= Array.from(
+                    crypto.getRandomValues(new Uint8Array(16)),
+                    byte => byte.toString(16).padStart(2, '0')
+                ).join('');
+                headers = { ...headers, ...playbackHeaders };
+            }
         }
 
         const body = {
@@ -4621,7 +4755,7 @@ SOFTWARE.
         const controller = new AbortController();
         const backupType = platform === 'web' ? playerType : playerType + '-' + platform;
         const isExtraBackup = isAndroidSite || PreferredBackupPlayerTypes.includes(backupType);
-        const timeoutId = setTimeout(() => controller.abort(), isExtraBackup ? 3000 : 5000);
+        const timeoutId = setTimeout(() => controller.abort(), isCloudFrontSession ? 950 : isExtraBackup ? 3000 : 5000);
         try {
             // Only the page closure holds captured credentials. Workers provide playback
             // parameters, while the endpoint, operation and request options are fixed here.
@@ -4949,6 +5083,9 @@ SOFTWARE.
         const lsPlayerType = localStorage.getItem('twitchAdSolutions_playerType');
         if (lsPlayerType !== null) {
             ForceAccessTokenPlayerType = lsPlayerType;
+        }
+        if (localStorage.getItem('twitchAdSolutions_preferSignedInCloudFront') === 'false') {
+            PreferSignedInCloudFront = false;
         }
         const lsPinBackup = localStorage.getItem('twitchAdSolutions_pinBackupPlayerType');
         if (lsPinBackup !== null) {
