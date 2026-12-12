@@ -15,7 +15,7 @@ On any signed-in live channel assigned to Akamai, the player checks for a CloudF
 
 When it detects an ad break, the script tries Twitch's Android mobile feed, mini-player, creator dashboard and channel-home feed in that order before it falls back to other streams or stripping. During a midroll, it can also try Twitch's Android app feed when you're signed in. Each of these feeds has a three-second limit and requires an ad-free playlist using the same video codec family. The mini-player stream may be lower resolution.
 
-If every backup has ads at the live edge, the original Twitch stream keeps playing. During a midroll, the script rechecks the dashboard and channel-home playlists it already opened, one at a time in the background. It can switch back when a feed has fresh, ad-free video that overlaps the current stream time. If neither qualifies, Twitch keeps playing normally.
+If every backup has ads at the live edge, the original Twitch stream keeps playing. During a midroll, the script rechecks the Android mobile feed, mini-player, dashboard and channel-home playlists it already opened, one at a time in the background. It can switch back when a feed has fresh, ad-free video that overlaps the current stream time. If none qualifies, Twitch keeps playing normally.
 
 ## Test
 

@@ -571,17 +571,22 @@ test('checks dashboard and channel home before stripping or falling back to the 
 });
 
 test('rechecks only existing compatible playlists while the original midroll plays', async t => {
-    const types = ['dashboard', 'channel_home_live'];
-    const variant = type => 'https://video.example.invalid/' + type + '/index.m3u8';
-    const master = type => 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=' + type + '-signature&token=' + type + '-token';
+    const mobile = 'mobile_feed-android';
+    const mini = 'picture-by-picture';
+    const types = [mobile, mini, 'dashboard', 'channel_home_live'];
+    const variants = { [mobile]: mobileFeedPlaylistUrl, [mini]: miniPlaylistUrl };
+    const masters = { [mobile]: mobileFeedMasterUrl, [mini]: miniMasterUrl };
+    const variant = type => variants[type] ?? 'https://video.example.invalid/' + type + '/index.m3u8';
+    const master = type => masters[type] ??
+        'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=' + type + '-signature&token=' + type + '-token';
     const dated = (text, seconds) => text.replace('#EXTINF:', '#EXT-X-PROGRAM-DATE-TIME:2026-12-05T00:00:' + seconds + 'Z\n#EXTINF:');
     const live = '#EXTM3U\n#EXTINF:2,live\nlive.ts\n#EXTINF:2,live\nnext.ts';
     const ad = dated(nativeAd, '10');
-    async function setup(initialAd = dated(nativeAd, '06'), dashboardCodec) {
+    async function setup({ initialAd = dated(nativeAd, '06'), mobileCodec, available = types } = {}) {
         let now = 100000;
         const media = new Map([[playlistUrl, initialAd], [backupUrl, nativeAd], [backupMasterUrl, backupMaster(backupUrl)]]);
-        for (const type of types) {
-            media.set(master(type), backupMaster(variant(type), type === 'dashboard' ? dashboardCodec : undefined));
+        for (const type of available) {
+            media.set(master(type), backupMaster(variant(type), type === mobile ? mobileCodec : undefined));
             media.set(variant(type), initialAd);
         }
         const browser = startPage('/test_channel', media, {
@@ -610,6 +615,8 @@ test('rechecks only existing compatible playlists while the original midroll pla
             const served = await s.poll();
             assert.ok(served.includes(new URL('next.ts', variant(recovered)).href));
             assert.equal(s.browser.workerMessages.at(-1).activeBackupPlayerType, recovered);
+            assert.deepEqual(s.requests().filter(url => url !== playlistUrl),
+                types.slice(0, types.indexOf(recovered) + 1).map(variant));
             assert.equal(await s.poll(), served);
             assert.ok(s.requests().every(url => url === playlistUrl || types.some(type => url === variant(type))));
         });
@@ -618,11 +625,11 @@ test('rechecks only existing compatible playlists while the original midroll pla
         const s = await setup();
         let finish;
         s.media.set(playlistUrl, ad);
-        s.media.set(variant('dashboard'), () => new Promise(resolve => { finish = resolve; }));
+        s.media.set(variant(mobile), () => new Promise(resolve => { finish = resolve; }));
         assert.equal(await s.poll(), ad);
         s.tick();
         assert.equal(await s.poll(), ad);
-        assert.deepEqual(s.requests().filter(url => url !== playlistUrl), [variant('dashboard')]);
+        assert.deepEqual(s.requests().filter(url => url !== playlistUrl), [variant(mobile)]);
         s.media.set(playlistUrl, cleanNative);
         for (let i = 0; i < 3; i++) assert.equal(await s.poll(), cleanNative);
         finish(new Response(dated(live, '12')));
@@ -644,19 +651,19 @@ test('rechecks only existing compatible playlists while the original midroll pla
         assert.equal(await s.poll(), ad);
     });
     await t.test('does not reprobe mismatched codecs or prerolls', async () => {
-        const mismatch = await setup(dated(nativeAd, '06'), 'hvc1.1.6.L93.B0');
+        const mismatch = await setup({ mobileCodec: 'hvc1.1.6.L93.B0' });
         await mismatch.poll();
         await mismatch.flush();
-        assert.deepEqual(mismatch.requests().filter(url => url !== playlistUrl), [variant('channel_home_live')]);
-        const preroll = await setup(ad.replace('MIDROLL', 'PREROLL'));
+        assert.deepEqual(mismatch.requests().filter(url => url !== playlistUrl), [variant(mini)]);
+        const preroll = await setup({ initialAd: ad.replace('MIDROLL', 'PREROLL') });
         await preroll.poll();
         assert.deepEqual(preroll.requests(), [playlistUrl]);
     });
     await t.test('drops expired sessions and never hands off an old clean result', async () => {
-        const s = await setup();
+        const s = await setup({ available: [mobile, mini] });
         s.media.set(playlistUrl, ad);
-        s.media.set(variant('dashboard'), () => new Response(null, { status: 403 }));
-        s.media.set(variant('channel_home_live'), dated(live, '12'));
+        s.media.set(variant(mobile), () => new Response(null, { status: 403 }));
+        s.media.set(variant(mini), dated(live, '12'));
         assert.equal(await s.poll(), ad);
         await s.flush();
         s.tick();
@@ -664,12 +671,12 @@ test('rechecks only existing compatible playlists while the original midroll pla
         await s.flush();
         s.tick();
         s.tick();
-        s.media.set(variant('channel_home_live'), nativeAd);
+        s.media.set(variant(mini), nativeAd);
         assert.equal(await s.poll(), ad);
         await s.flush();
         assert.equal(await s.poll(), ad);
         assert.deepEqual(s.requests().filter(url => url !== playlistUrl),
-            [variant('dashboard'), variant('channel_home_live'), variant('channel_home_live')]);
+            [variant(mobile), variant(mini), variant(mini)]);
     });
 });
 
@@ -772,11 +779,13 @@ test('plays native media when the backup also has ads and checks backups at the 
     for (let poll = 0; poll < 3; poll++) {
         assert.equal(await (await player.fetch(playlistUrl)).text(), cleanNative);
     }
+    const mobileProbesBeforeNextBreak = browser.network.filter(({ url }) => url === mobileFeedPlaylistUrl).length;
+    const miniProbesBeforeNextBreak = browser.network.filter(({ url }) => url === miniPlaylistUrl).length;
     media.set(playlistUrl, nativeAd);
     assert.equal(await (await player.fetch(playlistUrl)).text(), cleanBackup);
     assert.equal(browser.network.filter(({ url }) => url === backupUrl).length, initialBackupProbes + 1);
-    assert.equal(browser.network.filter(({ url }) => url === mobileFeedPlaylistUrl).length, 2);
-    assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 2);
+    assert.equal(browser.network.filter(({ url }) => url === mobileFeedPlaylistUrl).length, mobileProbesBeforeNextBreak + 1);
+    assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, miniProbesBeforeNextBreak + 1);
     assert.equal(browser.workerMessages.some(message => message.key === 'ReloadPlayer'), false);
 });
 

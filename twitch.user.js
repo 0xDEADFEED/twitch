@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch VAFT (0xDEADFEED)
 // @namespace    https://github.com/0xDEADFEED/twitch
-// @version      1.0.12
+// @version      1.0.13
 // @description  Block Twitch video ads using backup streams
 // @updateURL    https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.meta.js
 // @downloadURL  https://raw.githubusercontent.com/0xDEADFEED/twitch/refs/heads/release/twitch.user.js
@@ -2812,7 +2812,7 @@ SOFTWARE.
                                     const playable = allowAdLadenCandidate || getPlaylistTailKind(m3u8Text) === 'live';
                                     const clean = !hasMarkers && playable && (!isExtraBackup || getHeldAdSegmentUrls(m3u8Text).length === 0);
                                     if (recovery && recovery === streamInfo.MidrollRecovery && searchEpoch === recovery.epoch &&
-                                        (playerType === 'dashboard' || playerType === 'channel_home_live')) {
+                                        PreferredBackupPlayerTypes.includes(playerType)) {
                                         const key = url + '|' + playerType;
                                         recovery.candidates.set(key, { key, type: playerType, url, variant: streamM3u8Url,
                                             master: encodingsM3u8, codec: currentCodecFamily, seenEdge: getDatedPlaylistWindow(m3u8Text)?.end ?? 0 });
