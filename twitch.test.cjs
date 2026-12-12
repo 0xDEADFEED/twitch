@@ -11,7 +11,7 @@ const twitchBlob = 'blob:https://www.twitch.tv/player';
 const twitchWorker = `
     self.requestToken = () => getAccessToken("test_channel", "site-PS4");
     self.scanPlaylist = (playlist) => stripAdSegments(playlist, false, createStreamInfo("test_channel", "", ""));
-    self.registerPlaylist = (url, backupUrl, usherParams = "") => {
+    self.registerPlaylist = (url, backupUrl, usherParams = "", useAllMethods = false) => {
         const info = createStreamInfo("test_channel", "", usherParams);
         info.Urls[url] = { Resolution: '640x360', FrameRate: 30, Codecs: 'avc1.4d401e' };
         info.BackupEncodingsM3U8Cache.site = [
@@ -20,8 +20,11 @@ const twitchWorker = `
             backupUrl
         ].join('\\n');
         StreamInfosByUrl[url] = info;
-        BackupPlayerTypes = ['site'];
-        PreferLowQualityBackup = false;
+        if (!useAllMethods) {
+            BackupMethods = BackupMethods.filter(method => method.tier === 'preferred' ||
+                method.tier === 'last' || method.id === 'site');
+            PreferLowQualityBackup = false;
+        }
     };
 `;
 const authorization = 'OAuth test-value';
@@ -570,6 +573,141 @@ test('checks dashboard and channel home before stripping or falling back to the 
     }
 });
 
+test('uses the configured method order and retains a working backup', async () => {
+    const media = new Map([
+        [playlistUrl, nativeAd],
+        [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl)], [mobileFeedPlaylistUrl, cleanMobileFeed],
+        [miniMasterUrl, backupMaster(miniPlaylistUrl)], [miniPlaylistUrl, cleanMini]
+    ]);
+    const browser = startPage('/test_channel', media, undefined, { localStorage: {
+        twitchAdSolutions_backupMethods: 'site-PS4,picture-by-picture,unknown,picture-by-picture,mobile_feed-android'
+    } });
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl, '', true);
+    for (let poll = 0; poll < 2; poll++) {
+        assert.equal(await (await player.fetch(playlistUrl)).text(), cleanMini);
+    }
+    const requests = browser.network.filter(({ url, options }) => url === endpoint && options?.body);
+    assert.equal(requests.length, 1);
+    assert.ok(isMiniPlayerTokenRequest(requests[0]));
+    assert.equal(browser.network.filter(({ url }) => url === miniPlaylistUrl).length, 2);
+    assert.equal(browser.network.some(({ url }) => url === mobileFeedPlaylistUrl), false);
+});
+
+test('supports a different playlist probe through the same selector', async () => {
+    const browser = startPage('/test_channel', new Map([[playlistUrl, nativeAd]]));
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+    let probed = 0;
+    player.BackupMethods = [{
+        id: 'test-source', tier: 'preferred', strictCodec: true, timeoutMs: 1000, async probe(method, context) {
+            assert.equal(method.id, 'test-source');
+            assert.equal(context.currentResolution.Codecs, 'avc1.4d401e');
+            probed++;
+            return { playlist: cleanBackup };
+        }
+    }];
+    assert.equal(await (await player.fetch(playlistUrl)).text(), cleanBackup);
+    assert.equal(probed, 1);
+    assert.equal(browser.network.some(({ url }) => url === endpoint), false);
+});
+
+test('caps fresh sessions across polls and resets the budget for the next break', async t => {
+    for (const limit of [null, '2']) {
+        await t.test(limit ? 'configured cap' : 'default cap', async () => {
+            const media = new Map([[playlistUrl, announcedAdPlaylist], [backupUrl, nativeAd]]);
+            const browser = startPage('/test_channel', media, undefined, { localStorage: {
+                twitchAdSolutions_backupSessionLimit: limit
+            } });
+            const { player } = await browser.startPlayer();
+            player.registerPlaylist(playlistUrl, backupUrl, '', true);
+            const tokenRequests = () => browser.network.filter(({ url, options }) => url === endpoint && options?.body);
+            for (let poll = 0; poll < 2; poll++) await player.fetch(playlistUrl);
+            const budget = limit ? Number(limit) : 6;
+            assert.equal(tokenRequests().length, budget);
+            assert.equal(new Set(tokenRequests().map(({ options }) => options.body)).size, budget);
+            media.set(playlistUrl, nativeAd);
+            assert.equal(await (await player.fetch(playlistUrl)).text(), nativeAd);
+            assert.equal(tokenRequests().length, budget);
+
+            media.set(playlistUrl, cleanNative);
+            for (let poll = 0; poll < 3; poll++) await player.fetch(playlistUrl);
+            media.set(playlistUrl, nativeAd);
+            assert.equal(await (await player.fetch(playlistUrl)).text(), nativeAd);
+            assert.equal(tokenRequests().length, 2 * budget);
+        });
+    }
+});
+
+test('rejects a regular backup with a different video codec', async () => {
+    const media = new Map([
+        [playlistUrl, nativeAd],
+        [backupUrl, cleanBackup],
+        [backupMasterUrl, backupMaster(backupUrl, 'hvc1.1.6.L93.B0')]
+    ]);
+    const browser = startPage('/test_channel', media, undefined, { localStorage: {
+        twitchAdSolutions_backupMethods: 'site'
+    } });
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+    player.StreamInfosByUrl[playlistUrl].BackupEncodingsM3U8Cache.site = null;
+    assert.equal(await (await player.fetch(playlistUrl)).text(), nativeAd);
+    assert.equal(browser.network.some(({ url }) => url === backupUrl), false);
+});
+
+test('starts a second probe for a slow first method and stops at the first clean result', async () => {
+    const timers = new Map();
+    const clock = {
+        setTimeout(callback, delay) {
+            const id = Symbol();
+            timers.set(id, { callback, delay });
+            return id;
+        },
+        clearTimeout(id) { timers.delete(id); }
+    };
+    let releaseMobile, releaseMini;
+    let mobileStarted, miniStarted;
+    const startedMobile = new Promise(resolve => { mobileStarted = resolve; });
+    const startedMini = new Promise(resolve => { miniStarted = resolve; });
+    const dashboard = 'dashboard';
+    const dashboardMaster = 'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=dashboard-signature&token=dashboard-token';
+    const dashboardVariant = 'https://video.example.invalid/dashboard/index.m3u8';
+    const dashboardVideo = '#EXTM3U\n#EXTINF:2,live\nhttps://video.example.invalid/dashboard/live.ts';
+    const media = new Map([
+        [playlistUrl, nativeAd],
+        [mobileFeedMasterUrl, backupMaster(mobileFeedPlaylistUrl)],
+        [mobileFeedPlaylistUrl, () => new Promise(resolve => { releaseMobile = resolve; mobileStarted(); })],
+        [miniMasterUrl, backupMaster(miniPlaylistUrl)],
+        [miniPlaylistUrl, () => new Promise(resolve => { releaseMini = resolve; miniStarted(); })],
+        [dashboardMaster, backupMaster(dashboardVariant)], [dashboardVariant, dashboardVideo]
+    ]);
+    const browser = startPage('/test_channel', media, clock, { localStorage: {
+        twitchAdSolutions_backupMethods: 'mobile_feed-android,picture-by-picture,dashboard,channel_home_live'
+    } });
+    const { player } = await browser.startPlayer();
+    player.registerPlaylist(playlistUrl, backupUrl);
+    const first = player.fetch(playlistUrl);
+    await startedMobile;
+    const secondPoll = player.fetch(playlistUrl);
+    assert.equal(browser.network.some(isMiniPlayerTokenRequest), false);
+    const hedge = [...timers.values()].find(timer => timer.delay === 180);
+    assert.ok(hedge);
+    hedge.callback();
+    await startedMini;
+    assert.equal(browser.network.some(getDashboardOrChannelHomeType), false);
+    releaseMini(new Response(nativeAd));
+    assert.equal(await (await first).text(), dashboardVideo);
+    assert.equal(await (await secondPoll).text(), dashboardVideo);
+    assert.equal(browser.workerMessages.at(-1).activeBackupPlayerType, dashboard);
+    assert.equal(browser.network.filter(isMobileFeedTokenRequest).length, 1);
+    assert.equal(browser.network.filter(isMiniPlayerTokenRequest).length, 1);
+    assert.deepEqual(browser.network.map(getDashboardOrChannelHomeType).filter(Boolean), [dashboard]);
+    releaseMobile(new Response(cleanMobileFeed));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(await (await player.fetch(playlistUrl)).text(), dashboardVideo);
+    assert.deepEqual(browser.network.map(getDashboardOrChannelHomeType).filter(Boolean), [dashboard]);
+});
+
 test('rechecks only existing compatible playlists while the original midroll plays', async t => {
     const mobile = 'mobile_feed-android';
     const mini = 'picture-by-picture';
@@ -581,6 +719,23 @@ test('rechecks only existing compatible playlists while the original midroll pla
         'https://usher.ttvnw.net/api/channel/hls/test_channel.m3u8?sig=' + type + '-signature&token=' + type + '-token';
     const dated = (text, seconds) => text.replace('#EXTINF:', '#EXT-X-PROGRAM-DATE-TIME:2026-12-05T00:00:' + seconds + 'Z\n#EXTINF:');
     const live = '#EXTM3U\n#EXTINF:2,live\nlive.ts\n#EXTINF:2,live\nnext.ts';
+    const laterLive = '#EXTM3U\n#EXTINF:2,live\nnext.ts\n#EXTINF:2,live\nafter-next.ts';
+    const retainedAds = count => [
+        '#EXTM3U',
+        '#EXT-X-START:TIME-OFFSET=-8',
+        '#EXT-X-MEDIA-SEQUENCE:101',
+        '#EXT-X-DISCONTINUITY-SEQUENCE:4',
+        '#EXT-X-MAP:URI="ad-init.mp4"',
+        '#EXT-X-DATERANGE:ID="ad",CLASS="twitch-stitched-ad",START-DATE="2026-12-05T00:00:06Z",DURATION=6',
+        '#EXT-X-DISCONTINUITY',
+        '#EXT-X-PROGRAM-DATE-TIME:2026-12-05T00:00:06Z',
+        '#EXTINF:6,ad', 'old-ad.ts',
+        '#EXT-X-DATERANGE:ID="live",CLASS="twitch-stream-source",START-DATE="2026-12-05T00:00:12Z",STREAM-SOURCE="live"',
+        '#EXT-X-MAP:URI="live-init.mp4"',
+        '#EXT-X-PROGRAM-DATE-TIME:2026-12-05T00:00:12Z',
+        ...Array.from({ length: count }, (_, i) => '#EXTINF:2,live\nlive-' + i + '.mp4'),
+        '#EXT-X-TWITCH-PREFETCH:unverified.mp4'
+    ].join('\n');
     const ad = dated(nativeAd, '10');
     async function setup({ initialAd = dated(nativeAd, '06'), mobileCodec, available = types } = {}) {
         let now = 100000;
@@ -612,15 +767,96 @@ test('rechecks only existing compatible playlists while the original midroll pla
                 if (type === recovered) break;
                 s.tick();
             }
+            assert.equal(await s.poll(), ad);
+            s.tick();
+            s.media.set(variant(recovered), dated(laterLive, '13.543'));
+            assert.equal(await s.poll(), ad);
+            await s.flush();
             const served = await s.poll();
-            assert.ok(served.includes(new URL('next.ts', variant(recovered)).href));
+            assert.ok(served.includes(new URL('after-next.ts', variant(recovered)).href));
             assert.equal(s.browser.workerMessages.at(-1).activeBackupPlayerType, recovered);
             assert.deepEqual(s.requests().filter(url => url !== playlistUrl),
-                types.slice(0, types.indexOf(recovered) + 1).map(variant));
+                [...types.slice(0, types.indexOf(recovered) + 1).map(variant), variant(recovered)]);
             assert.equal(await s.poll(), served);
             assert.ok(s.requests().every(url => url === playlistUrl || types.some(type => url === variant(type))));
         });
     }
+    await t.test('switches after two live-only tails even while finished ads stay listed', async () => {
+        const s = await setup({ available: [mobile] });
+        s.media.set(playlistUrl, ad);
+        s.media.set(variant(mobile), retainedAds(2));
+        assert.equal(await s.poll(), ad);
+        await s.flush();
+        assert.equal(await s.poll(), ad);
+        s.tick();
+        s.media.set(variant(mobile), retainedAds(3));
+        assert.equal(await s.poll(), ad);
+        await s.flush();
+        const served = await s.poll();
+        assert.equal(s.browser.workerMessages.at(-1).activeBackupPlayerType, mobile);
+        assert.match(served, /#EXT-X-MEDIA-SEQUENCE:102\b/);
+        assert.match(served, /#EXT-X-DISCONTINUITY-SEQUENCE:5\b/);
+        assert.ok(served.includes(new URL('live-init.mp4', variant(mobile)).href));
+        assert.ok(served.includes(new URL('live-2.mp4', variant(mobile)).href));
+        assert.doesNotMatch(served, /old-ad\.ts|ad-init\.mp4|unverified\.mp4|stitched-ad|#EXT-X-START:/);
+        s.media.set(playlistUrl, dated(nativeAd, '12'));
+        s.media.set(variant(mobile), retainedAds(4));
+        const refreshed = await s.poll();
+        assert.ok(refreshed.includes(new URL('live-3.mp4', variant(mobile)).href));
+        assert.doesNotMatch(refreshed, /old-ad\.ts|unverified\.mp4/);
+        assert.equal(s.browser.workerMessages.at(-1).activeBackupPlayerType, mobile);
+        s.media.set(variant(mobile), retainedAds(4).replace('#EXT-X-MAP:URI="live-init.mp4"',
+            '#EXT-X-DATERANGE:ID="new-ad",CLASS="twitch-stitched-ad",START-DATE="2026-12-05T00:00:18Z",DURATION=6\n' +
+            '#EXT-X-MAP:URI="live-init.mp4"'));
+        assert.equal(await s.poll(), dated(nativeAd, '12'));
+        assert.ok(s.browser.workerMessages.at(-1).usingOriginalPlaylist);
+    });
+    await t.test('rejects stale ads without a verified return to live', async () => {
+        for (const alter of [
+            value => value.replace(/,STREAM-SOURCE="live"/, ''),
+            value => value.replace('DURATION=6', 'PLANNED-DURATION=6'),
+            value => value.replace('DURATION=6', 'DURATION=7'),
+            value => value.replace('live-1.mp4', 'live-1/adsquared/chunk.mp4'),
+            value => value.replace('live-1.mp4', 'live-1.mp4\n#EXT-X-CUE-OUT:30')
+        ]) {
+            const s = await setup({ available: [mini] });
+            s.media.set(playlistUrl, ad);
+            for (const count of [2, 3]) {
+                s.media.set(variant(mini), alter(retainedAds(count)));
+                assert.equal(await s.poll(), ad);
+                await s.flush();
+                s.tick();
+            }
+            assert.equal(await s.poll(), ad);
+        }
+    });
+    await t.test('does not switch when the latest segment or its time repeats', async () => {
+        for (const second of [dated(live, '13.543'), dated(laterLive, '11.543')]) {
+            const s = await setup({ available: [mini] });
+            s.media.set(playlistUrl, ad);
+            for (const sample of [dated(live, '11.543'), second]) {
+                s.media.set(variant(mini), sample);
+                assert.equal(await s.poll(), ad);
+                await s.flush();
+                s.tick();
+            }
+            assert.equal(await s.poll(), ad);
+        }
+    });
+    await t.test('rejects two advancing samples that do not overlap the native live edge', async () => {
+        for (const [first, second] of [['07', '09'], ['24', '26']]) {
+            const s = await setup({ initialAd: dated(nativeAd, '00'), available: [mini] });
+            s.media.set(playlistUrl, ad);
+            for (const sample of [dated(live, first), dated(laterLive, second)]) {
+                s.media.set(variant(mini), sample);
+                assert.equal(await s.poll(), ad);
+                await s.flush();
+                s.tick();
+            }
+            assert.equal(await s.poll(), ad);
+            assert.equal(s.browser.workerMessages.at(-1).usingOriginalPlaylist, true);
+        }
+    });
     await t.test('holds native playback during a slow recheck and discards it when the break ends', async () => {
         const s = await setup();
         let finish;
@@ -663,10 +899,14 @@ test('rechecks only existing compatible playlists while the original midroll pla
         const s = await setup({ available: [mobile, mini] });
         s.media.set(playlistUrl, ad);
         s.media.set(variant(mobile), () => new Response(null, { status: 403 }));
-        s.media.set(variant(mini), dated(live, '12'));
+        s.media.set(variant(mini), dated(live, '11.543'));
         assert.equal(await s.poll(), ad);
         await s.flush();
         s.tick();
+        assert.equal(await s.poll(), ad);
+        await s.flush();
+        s.tick();
+        s.media.set(variant(mini), dated(laterLive, '13.543'));
         assert.equal(await s.poll(), ad);
         await s.flush();
         s.tick();
@@ -676,7 +916,7 @@ test('rechecks only existing compatible playlists while the original midroll pla
         await s.flush();
         assert.equal(await s.poll(), ad);
         assert.deepEqual(s.requests().filter(url => url !== playlistUrl),
-            [variant(mobile), variant(mini), variant(mini)]);
+            [variant(mobile), variant(mini), variant(mini), variant(mini)]);
     });
 });
 

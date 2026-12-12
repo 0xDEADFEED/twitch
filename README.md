@@ -15,7 +15,18 @@ On any signed-in live channel assigned to Akamai, the player checks for a CloudF
 
 When it detects an ad break, the script tries Twitch's Android mobile feed, mini-player, creator dashboard and channel-home feed in that order before it falls back to other streams or stripping. During a midroll, it can also try Twitch's Android app feed when you're signed in. Each of these feeds has a three-second limit and requires an ad-free playlist using the same video codec family. The mini-player stream may be lower resolution.
 
-If every backup has ads at the live edge, the original Twitch stream keeps playing. During a midroll, the script rechecks the Android mobile feed, mini-player, dashboard and channel-home playlists it already opened, one at a time in the background. It can switch back when a feed has fresh, ad-free video that overlaps the current stream time. If none qualifies, Twitch keeps playing normally.
+The search starts with the working backup, when there is one. If the first probe is still pending after 180 ms, a second can start. The first usable result wins. Each method has three seconds, each search has six seconds, and each ad break can open up to six new backup sessions by default. A method can open one new session per break.
+
+To test a different set of methods, set `twitchAdSolutions_backupMethods` in the Twitch console to a comma-separated list of method IDs in the order you want. An empty list disables backup probes. For example:
+
+```js
+localStorage.setItem('twitchAdSolutions_backupMethods', 'mobile_feed-android,picture-by-picture,site')
+localStorage.setItem('twitchAdSolutions_backupSessionLimit', '3')
+```
+
+Reload Twitch to apply these settings. Remove either key to restore its default. The available IDs are `mobile_feed-android`, `picture-by-picture`, `dashboard`, `channel_home_live`, `site-PS4`, `site`, `popout`, `mobile_web`, `embed`, `autoplay`, and signed-in `site-android`.
+
+If every backup has ads at the live edge, the original Twitch stream keeps playing. During a midroll, the script rechecks the Android mobile feed, mini-player, dashboard and channel-home playlists it already opened, one at a time in the background. It switches only after two checks show advancing live video with a matching codec and overlapping stream time. A backup can qualify while it still lists finished ads if Twitch marks the return to live and the script can serve the verified live segments on their own.
 
 ## Test
 
